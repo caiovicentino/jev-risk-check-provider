@@ -5,7 +5,7 @@
 // versions installed there, and why. The same advisory on any other path or at any other version
 // still fails, as does any other high or critical advisory, an acceptance past its review date,
 // and an audit that failed or gave a report in a format it does not read. A package flagged only through accepted or lesser findings (`via` names another
-// package) is covered by them.
+// package) is covered by them. A package with no severity the gate knows, or flagged through nothing, fails.
 //
 //   node scripts/audit-gate.mjs        (from the directory to audit)
 import { execFileSync } from "node:child_process";
@@ -37,7 +37,10 @@ export function failures(report, today = new Date().toISOString().slice(0, 10), 
   const out = [];
   for (const a of acceptances) if (today > a.review) out.push(`${a.advisory}: the acceptance is past its review date (${a.review}); review it`);
   // A package's own advisories are all lesser or accepted at exactly the paths and versions installed.
+  // One flagged through nothing is not covered: `every` holds for an empty list (2026-12-04 review).
   const own = (v) =>
+    Array.isArray(v.via) &&
+    v.via.length > 0 &&
     v.via.every((via) => {
       if (typeof via === "string" || LESSER.has(via?.severity)) return true;
       const id = String(via?.url ?? "").split("/").pop();
@@ -59,7 +62,9 @@ export function failures(report, today = new Date().toISOString().slice(0, 10), 
     return true;
   };
   for (const [name, v] of Object.entries(vulns)) {
-    if (BLOCKING.has(v.severity) && !covered(name)) out.push(`${name} (${v.severity}) at ${v.nodes.join(", ")}: ${v.via.map((via) => (typeof via === "string" ? via : via.url)).join(", ")}`);
+    // A severity that is neither blocking nor lesser (missing, or a future npm's) fails: it passed unread (2026-12-04 review).
+    const unrated = !BLOCKING.has(v.severity) && !LESSER.has(v.severity);
+    if (unrated || (BLOCKING.has(v.severity) && !covered(name))) out.push(`${name} (${v.severity}) at ${v.nodes.join(", ")}: ${v.via.map((via) => (typeof via === "string" ? via : via.url)).join(", ")}`);
   }
   return out;
 }

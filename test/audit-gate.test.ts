@@ -83,6 +83,22 @@ test("without an acceptance the same report fails", () => {
   assert.equal(failures(accepted, TODAY, installed, []).length, 4, "zod and the three x402 packages flagged through it");
 });
 
+test("a package flagged through nothing, or with no severity the gate knows, fails (2026-12-04 review)", () => {
+  // npm emits neither shape; before this fix both passed, read as covered.
+  const empty: AuditReport = { vulnerabilities: { tar: { severity: "critical", nodes: ["node_modules/tar"], via: [] } } };
+  assert.deepEqual(failures(empty, TODAY, installed, []), ["tar (critical) at node_modules/tar: "]);
+  assert.deepEqual(gate(empty), ["tar (critical) at node_modules/tar: "], "an acceptance for another advisory does not cover it");
+  for (const severity of [undefined, "", "severe", "HIGH"]) {
+    const unrated = { vulnerabilities: { tar: { severity, nodes: ["node_modules/tar"], via: [{ url: "https://github.com/advisories/GHSA-xxxx-yyyy-zzzz", severity: "low" }] } } } as unknown as AuditReport;
+    assert.equal(failures(unrated, TODAY, installed, []).length, 1, `severity ${String(severity)}`);
+  }
+  // The lesser severities still pass without an acceptance, whatever they are flagged through.
+  for (const severity of ["info", "low", "moderate"]) {
+    const lesser: AuditReport = { vulnerabilities: { tar: { severity, nodes: ["node_modules/tar"], via: ["minipass"] }, minipass: { severity, nodes: ["node_modules/minipass"], via: [{ url: "https://github.com/advisories/GHSA-xxxx-yyyy-zzzz", severity }] } } };
+    assert.deepEqual(failures(lesser, TODAY, installed, []), [], severity);
+  }
+});
+
 test("run through a symlink, the gate still audits: it never exits 0 without a report", () => {
   const dir = mkdtempSync(join(tmpdir(), "audit-gate-"));
   try {

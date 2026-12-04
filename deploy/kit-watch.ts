@@ -68,6 +68,12 @@ const KIT_WATCH_STALE_S = 180;
  */
 export const LEASE_MS = 5 * 60 * 1000;
 /**
+ * A run starts no segment once it has lasted this long: endpoints that answer slowly but validly
+ * are never dropped, and a run that outlasted its lease let a second one scan the same blocks
+ * (2026-12-04 review). Half the lease is left for the segment under way and the run's writes.
+ */
+export const RUN_BUDGET_MS = LEASE_MS / 2;
+/**
  * The coverage accounting the stats follow (provider 0.6.4): every hole counted, and the start of
  * the current unbroken coverage kept. Stats from before it are migrated once (`scanChain`).
  */
@@ -154,7 +160,7 @@ const blockOf = (p: PendingRead) => (p.creation ?? p.authorization)?.block ?? -1
 type ChainInputs = { delegatesRaw: string | null; queueRaw: string | null };
 
 /** One chain: queued reads, then cursor → scan → watchlist, delegates, learned families. Returns those families and the chain's verdicts. */
-async function scanChain(env: WorkerEnv, chain: WatchChain, families: FamilyIndex, stats: KitWatchStats, inputs: ChainInputs, opts: { fetchImpl?: typeof fetch | undefined; now: number }): Promise<{ learned: Family[]; verdicts: Iterable<DelegateVerdict> }> {
+async function scanChain(env: WorkerEnv, chain: WatchChain, families: FamilyIndex, stats: KitWatchStats, inputs: ChainInputs, opts: { fetchImpl?: typeof fetch | undefined; now: number; spent?: () => boolean }): Promise<{ learned: Family[]; verdicts: Iterable<DelegateVerdict> }> {
   const kv = env.RATE;
   if (!kv) return { learned: [], verdicts: [] };
   const plan = PLAN[chain];
@@ -244,13 +250,17 @@ async function scanChain(env: WorkerEnv, chain: WatchChain, families: FamilyInde
   let scannedTo = from - 1;
   let blockError: string | null = null;
   for (let n = from; n <= to; n += plan.segment) {
+    if (opts.spent?.()) {
+      blockError = `the run's time budget (${RUN_BUDGET_MS / 1000} s) was spent before block ${n}`;
+      break;
+    }
     const end = Math.min(to, n + plan.segment - 1);
     const act = newActivity();
     try {
       // Each batch's block bodies are dropped once its activity is taken: full blocks are large.
       await rpc.eachBlocks(n, end, (blocks) => void addBlocks(act, blocks, chain, settled, sampled));
     } catch (err) {
-      blockError = String(err).slice(0, 400);
+      blockError = String(err).slice(0, 700);
       break;
     }
     const res = await scanActivity(act, deps);
@@ -369,10 +379,14 @@ async function scanChain(env: WorkerEnv, chain: WatchChain, families: FamilyInde
 }
 
 /** The cron: both chains, bounded work per run; a lease held for the whole run keeps runs apart. */
-export async function runKitWatch(env: WorkerEnv, opts: { fetchImpl?: typeof fetch; now?: number } = {}): Promise<KitWatchStats | null> {
+export async function runKitWatch(env: WorkerEnv, opts: { fetchImpl?: typeof fetch; now?: number; clock?: () => number } = {}): Promise<KitWatchStats | null> {
   const kv = env.RATE;
   if (!kv || env.KIT_WATCH === "off") return null;
   const now = opts.now ?? Date.now();
+  // The time budget follows the real clock, whatever `now` the caller gave the run.
+  const clock = opts.clock ?? (() => Date.now());
+  const started = clock();
+  const spent = () => clock() - started >= RUN_BUDGET_MS;
   // One round of KV reads for the whole run (a cron placed far away pays ~0.3 s per round): the
   // lease, the stats, the families, and each chain's delegates and queue.
   const [leaseRaw, statsRaw, registryRaw, learnedRaw, ...chainRaw] = await Promise.all([
@@ -397,7 +411,7 @@ export async function runKitWatch(env: WorkerEnv, opts: { fetchImpl?: typeof fet
     for (const [i, chain] of WATCH_CHAINS.entries()) {
       try {
         const inputs = { delegatesRaw: chainRaw[2 * i] ?? null, queueRaw: chainRaw[2 * i + 1] ?? null };
-        const scanned = await scanChain(env, chain, families, stats, inputs, { fetchImpl: opts.fetchImpl, now });
+        const scanned = await scanChain(env, chain, families, stats, inputs, { fetchImpl: opts.fetchImpl, now, spent });
         newlyLearned.push(...scanned.learned);
         verdicts.push(...scanned.verdicts);
       } catch (err) {

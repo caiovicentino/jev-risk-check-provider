@@ -152,10 +152,12 @@ async function getJson<T>(url: string): Promise<{ body: T; sha256: string }> {
   return { body: JSON.parse(text) as T, sha256: createHash("sha256").update(text).digest("hex") };
 }
 
-async function headCommit(repo: string): Promise<{ sha: string; date: string }> {
+export async function headCommit(repo: string, token = process.env.GITHUB_TOKEN, doFetch: typeof fetch = fetch): Promise<{ sha: string; date: string }> {
   // With GITHUB_TOKEN the lookup has its own rate limit: unauthenticated ones share the address's (a CI runner got HTTP 403 on 2026-12-03).
-  const token = process.env.GITHUB_TOKEN;
-  const res = await fetch(`https://api.github.com/repos/${repo}/commits/main`, { headers: { Accept: "application/vnd.github+json", ...(token ? { Authorization: `Bearer ${token}` } : {}) } });
+  const lookup = (bearer: string | undefined) => doFetch(`https://api.github.com/repos/${repo}/commits/main`, { headers: { Accept: "application/vnd.github+json", ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}) } });
+  let res = await lookup(token);
+  // A token GitHub refuses (an expired one in a maintainer's shell) does not fail a lookup that needs none (2026-12-04 review).
+  if (res.status === 401 && token) res = await lookup(undefined);
   if (!res.ok) throw new Error(`${repo} commit lookup: HTTP ${res.status}`);
   const c = (await res.json()) as { sha: string; commit: { committer: { date: string } } };
   // The SHA becomes part of the list URLs.

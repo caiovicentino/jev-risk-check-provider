@@ -47,13 +47,13 @@ jobs:
           node-version: ">=22.23.4 <23"
           cache: npm
       - run: npm ci --ignore-scripts
-      - name: Regenerate OFAC and MetaMask data
+      - name: Regenerate OFAC data
+        run: npx tsx scripts/update-ofac.ts
+      - name: Regenerate MetaMask data
         env:
           # The job's read-only token, for the upstream commit lookup: unauthenticated, it shares the runner's rate limit.
           GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          npx tsx scripts/update-ofac.ts
-          npx tsx scripts/update-threat-feeds.ts
+        run: npx tsx scripts/update-threat-feeds.ts
       - name: The refreshed data must pass the test suite
         run: npm test
       - run: npx tsx scripts/publish-feeds.ts feeds-out
