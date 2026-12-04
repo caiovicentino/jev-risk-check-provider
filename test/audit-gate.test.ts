@@ -7,7 +7,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { ACCEPTED, failures, type AuditReport } from "../scripts/audit-gate.mjs";
+import { ACCEPTED, failures, type Acceptance, type AuditReport } from "../scripts/audit-gate.mjs";
 
 const ZOD = "https://github.com/advisories/GHSA-mrhx-c7xc-m3w5";
 const TODAY = "2026-10-24";
@@ -15,6 +15,9 @@ const X402_ZOD = ["node_modules/@x402/core/node_modules/zod", "node_modules/@x40
 // The versions in the lockfile: x402's zod 3 copies, and the top-level zod.
 const lock: Record<string, string> = { [X402_ZOD[0]!]: "3.25.76", [X402_ZOD[1]!]: "3.25.76", "node_modules/zod": "4.6.5" };
 const installed = (node: string) => lock[node];
+// The acceptance the gate held from 2026-10-24 until @x402 2.32.0 moved to zod 4.
+const ZOD_ACCEPTANCE: Acceptance = { advisory: "GHSA-mrhx-c7xc-m3w5", nodes: [...X402_ZOD], versions: ["3.25.76"], reason: "zod 3.25.76 under @x402/core and @x402/evm 2.28.0: no zod 3 release fixes it, and the vulnerable code is not on the v3 API they use", review: "2026-11-24" };
+const gate = (report: AuditReport, today = TODAY, at: (node: string) => string | undefined = installed) => failures(report, today, at, [ZOD_ACCEPTANCE]);
 // The shape npm audit --json gave on 2026-10-24 once the top-level zod was 4.6.7.
 const accepted: AuditReport = {
   vulnerabilities: {
@@ -26,55 +29,58 @@ const accepted: AuditReport = {
 };
 
 test("the accepted advisory on its own paths passes, packages flagged only through it included", () => {
-  assert.deepEqual(failures(accepted, TODAY, installed), []);
-  assert.deepEqual(failures({ vulnerabilities: {} }, TODAY, installed), []);
+  assert.deepEqual(gate(accepted, TODAY, installed), []);
+  assert.deepEqual(gate({ vulnerabilities: {} }, TODAY, installed), []);
 });
 
 test("the same advisory on another path fails: the top-level zod is not covered", () => {
   const report = structuredClone(accepted);
   report.vulnerabilities!.zod!.nodes.push("node_modules/zod");
-  const failed = failures(report, TODAY, installed);
+  const failed = gate(report, TODAY, installed);
   assert.equal(failed.length, 4, `zod and the three x402 packages flagged through it\n${failed.join("\n")}`);
   assert.match(failed.join("\n"), /zod \(high\) at .*node_modules\/zod: .*GHSA-mrhx-c7xc-m3w5/);
 });
 
 test("the same advisory at an accepted path fails when another version is installed there", () => {
-  const failed = failures(accepted, TODAY, (node) => (node === X402_ZOD[1] ? "4.5.0" : installed(node)));
+  const failed = gate(accepted, TODAY, (node) => (node === X402_ZOD[1] ? "4.5.0" : installed(node)));
   assert.equal(failed.length, 4, failed.join("\n"));
-  assert.equal(failures(accepted, TODAY, () => undefined).length, 4, "a path the lockfile does not hold is not accepted");
+  assert.equal(gate(accepted, TODAY, () => undefined).length, 4, "a path the lockfile does not hold is not accepted");
 });
 
 test("any other high or critical advisory fails, also through an accepted package; moderate and low do not", () => {
   const other = structuredClone(accepted);
   other.vulnerabilities!["body-parser"] = { severity: "high", nodes: ["node_modules/body-parser"], via: [{ url: "https://github.com/advisories/GHSA-27r3-jxmh-p828", severity: "high" }] };
-  assert.deepEqual(failures(other, TODAY, installed), ["body-parser (high) at node_modules/body-parser: https://github.com/advisories/GHSA-27r3-jxmh-p828"]);
+  assert.deepEqual(gate(other, TODAY, installed), ["body-parser (high) at node_modules/body-parser: https://github.com/advisories/GHSA-27r3-jxmh-p828"]);
   const mixed = structuredClone(accepted);
   mixed.vulnerabilities!["@x402/core"]!.via.push({ url: "https://github.com/advisories/GHSA-xxxx-yyyy-zzzz", severity: "critical" });
-  assert.equal(failures(mixed, TODAY, installed).length, 3, "@x402/core and the two in the report flagged through it");
+  assert.equal(gate(mixed, TODAY, installed).length, 3, "@x402/core and the two in the report flagged through it");
   const unrated = structuredClone(accepted);
   unrated.vulnerabilities!["@x402/core"]!.via.push({ url: "https://github.com/advisories/GHSA-xxxx-yyyy-zzzz" });
-  assert.equal(failures(unrated, TODAY, installed).length, 3, "an advisory with no severity needs an acceptance too");
+  assert.equal(gate(unrated, TODAY, installed).length, 3, "an advisory with no severity needs an acceptance too");
   const moderate = structuredClone(accepted);
   moderate.vulnerabilities!["fast-uri"] = { severity: "moderate", nodes: ["node_modules/fast-uri"], via: [{ url: "https://github.com/advisories/GHSA-w74x-v6f9-j3xg", severity: "moderate" }] };
-  assert.deepEqual(failures(moderate, TODAY, installed), []);
+  assert.deepEqual(gate(moderate, TODAY, installed), []);
 });
 
 test("a lesser advisory next to the accepted one, and a cycle among covered packages, pass", () => {
   const lesser = structuredClone(accepted);
   lesser.vulnerabilities!.zod!.via.push({ url: "https://github.com/advisories/GHSA-aaaa-bbbb-cccc", severity: "moderate" });
-  assert.deepEqual(failures(lesser, TODAY, installed), []);
+  assert.deepEqual(gate(lesser, TODAY, installed), []);
   const cycle = structuredClone(accepted);
   cycle.vulnerabilities!["@x402/core"]!.via.push("@x402/evm");
-  assert.deepEqual(failures(cycle, TODAY, installed), []);
+  assert.deepEqual(gate(cycle, TODAY, installed), []);
   // The same cycle with an unaccepted advisory on one side fails on both sides and everything flagged through them.
   cycle.vulnerabilities!["@x402/evm"]!.via.push({ url: "https://github.com/advisories/GHSA-xxxx-yyyy-zzzz", severity: "high" });
-  assert.equal(failures(cycle, TODAY, installed).length, 3, failures(cycle, TODAY, installed).join("\n"));
+  assert.equal(gate(cycle, TODAY, installed).length, 3, gate(cycle, TODAY, installed).join("\n"));
 });
 
 test("an acceptance past its review date fails, so it is looked at again", () => {
-  const [zod] = ACCEPTED;
-  assert.ok(zod && zod.reason.length > 100 && /^\d{4}-\d{2}-\d{2}$/.test(zod.review) && zod.versions.length > 0);
-  assert.match(failures(accepted, "2099-01-01", installed).join("\n"), /past its review date/);
+  for (const a of [ZOD_ACCEPTANCE, ...ACCEPTED]) assert.ok(a.reason.length > 100 && /^\d{4}-\d{2}-\d{2}$/.test(a.review) && a.versions.length > 0 && a.nodes.length > 0, a.advisory);
+  assert.match(gate(accepted, "2099-01-01").join("\n"), /past its review date/);
+});
+
+test("without an acceptance the same report fails", () => {
+  assert.equal(failures(accepted, TODAY, installed, []).length, 4, "zod and the three x402 packages flagged through it");
 });
 
 test("run through a symlink, the gate still audits: it never exits 0 without a report", () => {

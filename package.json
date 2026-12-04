@@ -1,6 +1,6 @@
 {
   "name": "x402check",
-  "version": "0.6.29",
+  "version": "0.6.30",
   "private": true,
   "type": "module",
   "engines": {
@@ -46,22 +46,23 @@
     "tsx": "^4.19.0",
     "tweetnacl": "^1.0.3",
     "typescript": "^5.7.0",
-    "wrangler": "4.157.0"
+    "wrangler": "4.167.0"
   },
   "dependencies": {
     "@noble/curves": "2.4.0",
     "@noble/hashes": "2.4.0",
-    "@x402/core": "^2.28.0",
-    "@x402/evm": "^2.28.0",
-    "@x402/fetch": "^2.28.0",
-    "@x402/svm": "^2.28.0",
-    "ai": "^7.0.153",
-    "tldts": "^7.4.19",
-    "viem": "^2.57.11"
+    "@x402/core": "^2.32.0",
+    "@x402/evm": "^2.32.0",
+    "@x402/fetch": "^2.32.0",
+    "@x402/svm": "^2.32.0",
+    "ai": "^7.0.181",
+    "tldts": "^7.5.5",
+    "viem": "^2.58.6"
   },
   "overrides": {
     "jayson": {
       "uuid": "^11.1.1"
-    }
+    },
+    "ws@>=8.0.0 <8.23.0": "^8.23.0"
   }
 }

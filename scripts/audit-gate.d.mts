@@ -4,4 +4,4 @@ export type AuditReport = {
   metadata?: { vulnerabilities?: Record<string, number> };
 };
 export declare const ACCEPTED: Acceptance[];
-export declare function failures(report: AuditReport, today?: string, installed?: (node: string) => string | undefined): string[];
+export declare function failures(report: AuditReport, today?: string, installed?: (node: string) => string | undefined, acceptances?: Acceptance[]): string[];

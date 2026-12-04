@@ -5,11 +5,11 @@ The lead agent's daily routine for x402check: check production and the repositor
 ## Schedule
 
 - **When:** once a day at about 09:07 in the owner's time zone (12:07 UTC). That is after the feeds workflow (it lands around 11:00 UTC), the ScamSniffer refresh (05:37) and the model canary (06:07).
-- **How:** a Claude Code session cron (`CronCreate`).
-  - It lives in the owner's open Claude Code session on his Mac, and fires only while that session is idle.
-  - It expires after 7 days. Each run renews it from day 6 and records the dates in `.cache/maintenance/state.json` → `cron`.
-  - A second session cron, the **thread watch**, runs `npx tsx scripts/daily-check.ts --threads` every two hours from 08:47 to 22:47. That mode is read-only and writes no files. It reports a followed thread whose last word is someone else's and not yet read, records it, and tells the owner when a maintainer answers. It also prints production's failures (`FAIL`: `/healthz`, facilitators, routes, the attestation key, the model canary, a stalled or lagging kit watch; not the warnings, which the daily run reports), and the watch follows the runbooks for them: on 2026-11-05 Base's kit watch fell an hour behind between two daily runs, and only the next daily run saw it. It compares with the daily run's `state.json`, which it reads and never writes, so a burst of new holes since that run fails there too. The daily run renews it the same way (`state.json` → `thread_watch`).
-  - If the session closes, the routine stops. The next agent the owner talks to sets it up again (`CronCreate`, cron `7 9 * * *`, prompt: "Manutenção diária do x402check: siga docs/MAINTENANCE.md.").
+- **How:** two Builders Bot routines of the `x402check` channel (since 2026-12-03), which the owner sees and can pause in the app. They run while Builders Bot runs on his Mac, and do not expire.
+  - **Daily maintenance** (`x402check: manutenção diária`, 09:07 America/Sao_Paulo): this routine, start to end. A run missed while the app was off runs once when it is back.
+  - **The watch** (`x402check: vigia de produção e threads`, every two hours from 08:47 to 22:47): `npx tsx scripts/daily-check.ts --threads`. That mode is read-only and writes no files. It reports a followed thread whose last word is someone else's and not yet read, and tells the owner when a maintainer answers. It also prints production's failures (`FAIL`: `/healthz`, facilitators, routes, the attestation key, the model canary, a stalled or lagging kit watch; not the warnings, which the daily run reports), and the watch follows the runbooks for them: on 2026-11-05 Base's kit watch fell an hour behind between two daily runs, and only the next daily run saw it. It compares with the daily run's `state.json`, which it reads and never writes, so a burst of new holes since that run fails there too. A quiet run says nothing.
+  - **The agent is the maintainer.** On 2026-12-04 the owner gave it standing permission to commit, push, merge and deploy what the runbooks allow without asking first ("pode fazer push sem eu ter que pedir"), and to report afterwards. AGENTS.md §4 still holds: what needs the owner there waits for him.
+  - Until 2026-11-12 both ran from Claude Code session crons, which expired after 7 days unless a run renewed them: they lapsed on 2026-11-19, and nothing ran until 2026-12-03 (`state.json` → `cron` and `thread_watch` are what is left of them).
 
 ## The routine
 
@@ -31,7 +31,7 @@ The lead agent's daily routine for x402check: check production and the repositor
      - `X402CHECK_BASE=https://x402check.xyz PAY_NETWORK=eip155:8453 npm run security:v5` (about $0.10);
      - `PAY_NETWORK=eip155:8453 npx tsx eval/replay.ts` ($0.0035).
 6. **Act** within the limits below.
-7. **Report**, and renew the cron when it is due.
+7. **Report.**
 
 ## What the routine fixes on its own
 
@@ -55,9 +55,9 @@ It follows AGENTS.md and its runbooks (§3.7 payments, §3.8 kit watch, §3.12 a
 
 ## Report
 
-- **Where and how:** in the session, in Brazilian Portuguese with correct accents, short.
+- **Where and how:** in the `x402check` channel, in Brazilian Portuguese with correct accents, short.
 - **What:** what is healthy; what changed (fixes, deploys, releases); money (new outside payments, the total); threads with news; and only what needs the owner, in one calm line.
-- **When to notify:** a quiet day gets no notification. Use `PushNotification` only when:
+- **When to ask for the owner's attention:** a quiet day gets the short report and nothing more. Say that he is needed only when:
   - production is down or degraded and the run could not fix it;
   - a first real customer pays;
   - the owner has to do something now.
@@ -70,5 +70,5 @@ It follows AGENTS.md and its runbooks (§3.7 payments, §3.8 kit watch, §3.12 a
   - kit-watch gaps and `unbroken_since`;
   - the settlements already seen, and the outside payments with their payers and user agents;
   - each thread's comment count;
-  - the cron's dates.
+  - the dates of the session crons that ran it until 2026-11-12.
 - `.cache/maintenance/evidence/`: weekly evaluation reports, kept out of the committed `eval/evidence/`.

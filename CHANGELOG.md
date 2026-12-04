@@ -120,6 +120,19 @@ Agent-framework integrations, two new packages.
   - **Peer and engine ranges** are the tested ones: `ai` 7.0.153 or later, and Node.js 22.12 or later.
 - **Tested through AgentKit's own x402 actions:** against a mock x402 v2 seller, `make_http_request_with_x402` (the one-shot path, which a `beforePayment` hook in the action provider cannot gate) and `retry_http_request_with_x402` pay a clean payee with the authorization that was checked, and refuse a drainer before the key signs; the seller receives nothing.
 
+## v0.6.30 — 2026-12-04: more endpoints for Base's kit watch; dependencies; the audit gate accepts nothing
+
+The first maintenance run since 2026-11-12, on 2026-12-03, found Base's kit watch hours behind, the feeds workflow failed that day, and CI due to fail on its next push. No verdict rule changes.
+
+- **Kit watch: Base's scan has two more endpoints that take a full batch.** On 2026-12-03 Base's watch was 22,000 blocks behind at 17:35 UTC and 27,000 at 21:42, with no new hole (`gaps` and `unbroken_since` unchanged, and attestations sign the real `complete_through`). Every endpoint of the rotation answered the cron with HTTP 429, timed out, or answered no whole batch, so a run took 90 to 155 s where it took 11 to 14 s, or ended after one segment of 100 blocks or none.
+  - bloXroute and ZAN join the rotation, and Sentio serves split batches (at most 5 calls a batch). `1rpc.io/base` leaves it: it answered no batch whole, and each run lost its timeouts to it.
+  - Measured that day from a Worker preview (Cloudflare's egress, not the cron's own): bloXroute served 72 of 72 batches of 10 blocks, ZAN 64 of 72, Sentio 52 of 52 batches of 5.
+  - A chain's error message keeps 400 characters (300 before), so it still names every endpoint.
+- **Dependencies:** `@x402/core`, `@x402/evm`, `@x402/fetch` and `@x402/svm` 2.32.0, `ai` 7.0.181, `tldts` 7.5.5, `viem` 2.58.6, `wrangler` 4.167.0; in the MCP server's tree `@x402/*` 2.32.0, `viem` 2.58.6 and the patched `hono` and `@hono/node-server`. `ws` is overridden to 8.23.0 (GHSA-37g9-w4hg-h9qr), since `viem` pins an older one.
+- **The audit gate accepts nothing.** `@x402/core` and `@x402/evm` 2.32.0 use zod 4, so no zod 3 is left in any tree, and the acceptance of GHSA-mrhx-c7xc-m3w5, past its review date since 2026-11-24, is gone. The gate's tests keep it as a fixture.
+- **Feeds workflow:** the upstream commit lookup sends the job's read-only token. Unauthenticated, it shared the runner's rate limit, and the 2026-12-03 run failed in its build with HTTP 403 (nothing was signed; the data in use stayed).
+- **Embedded OFAC snapshot:** the 2026-12-02 release (1 address more than the 2026-11-09 one).
+
 ## v0.6.29 — 2026-11-12: an endpoint that names no chain is no answer
 
 The 2026-11-12 maintenance run's independent review of v0.6.28 found no path where an endpoint that names another chain moves the cursor or has its blocks scanned, and 1 low problem in the kit watch (here) and 5 in the client and the Snap (Unreleased). None lets a payment or signature through unchecked, and production lost no block: all 14 scan endpoints answer `eth_chainId` with their chain's id. Each fix has a test that fails on the code before it.

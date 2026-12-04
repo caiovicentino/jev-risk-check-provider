@@ -250,7 +250,7 @@ async function scanChain(env: WorkerEnv, chain: WatchChain, families: FamilyInde
       // Each batch's block bodies are dropped once its activity is taken: full blocks are large.
       await rpc.eachBlocks(n, end, (blocks) => void addBlocks(act, blocks, chain, settled, sampled));
     } catch (err) {
-      blockError = String(err).slice(0, 300);
+      blockError = String(err).slice(0, 400);
       break;
     }
     const res = await scanActivity(act, deps);

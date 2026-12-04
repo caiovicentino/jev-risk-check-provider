@@ -153,7 +153,9 @@ async function getJson<T>(url: string): Promise<{ body: T; sha256: string }> {
 }
 
 async function headCommit(repo: string): Promise<{ sha: string; date: string }> {
-  const res = await fetch(`https://api.github.com/repos/${repo}/commits/main`, { headers: { Accept: "application/vnd.github+json" } });
+  // With GITHUB_TOKEN the lookup has its own rate limit: unauthenticated ones share the address's (a CI runner got HTTP 403 on 2026-12-03).
+  const token = process.env.GITHUB_TOKEN;
+  const res = await fetch(`https://api.github.com/repos/${repo}/commits/main`, { headers: { Accept: "application/vnd.github+json", ...(token ? { Authorization: `Bearer ${token}` } : {}) } });
   if (!res.ok) throw new Error(`${repo} commit lookup: HTTP ${res.status}`);
   const c = (await res.json()) as { sha: string; commit: { committer: { date: string } } };
   // The SHA becomes part of the list URLs.

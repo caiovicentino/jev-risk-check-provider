@@ -595,7 +595,7 @@ test("cron: a segment whose blocks no endpoint serves ends the run's scan there:
   const base = stuck.chains["eip155:8453"] as ChainStats;
   assert.deepEqual([base.cursor, base.gaps_total ?? 0], [609, 0], "two segments kept, no hole");
   // Every endpoint was asked; the two that serve evaluations last.
-  assert.match(base.error ?? "", /^Error: blocks 640-640 unavailable \((?:[a-z0-9.-]+: incomplete; ){5}mainnet\.base\.org: incomplete; base-rpc\.publicnode\.com: incomplete\)$/);
+  assert.match(base.error ?? "", /^Error: blocks 640-640 unavailable \((?:[a-z0-9.-]+: incomplete; ){7}mainnet\.base\.org: incomplete; base-rpc\.publicnode\.com: incomplete\)$/);
   assert.equal(stuck.chains["eip155:1"]?.error, undefined, "the other chain is untouched");
   assert.equal(coverageOf(stuck).complete_through["eip155:8453"], 609);
   const view = kitWatchStatus(stuck, Date.parse(stuck.updated_at)) as { chains: Record<string, Record<string, unknown>> };
@@ -633,7 +633,7 @@ test("head: the higher of two endpoints' answers, so one that stopped following 
   // 2026-11-08 review: since each run's rotation starts at the minute, the head came from a different
   // endpoint each minute, and one stuck behind the chain (1rpc.io's Base endpoint on 2026-11-05) made
   // one run in five scan nothing while its lag read 0.
-  const heads: Record<string, number | "down"> = { "1rpc.io": 0x100 };
+  const heads: Record<string, number | "down"> = { "base.rpc.blxrbdn.com": 0x100 };
   const asked: string[] = [];
   const fetchImpl = (async (url: string, init: RequestInit) => {
     asked.push(host(url));
@@ -651,10 +651,10 @@ test("head: the higher of two endpoints' answers, so one that stopped following 
   heads["base-mainnet.public.blastapi.io"] = "down";
   asked.length = 0;
   assert.equal(await kitWatchRpc("eip155:8453", { fetchImpl, turn: 1 }).head(), 0x180, "down, stale, then one more");
-  assert.deepEqual(asked, ["base-mainnet.public.blastapi.io", "1rpc.io", "base.meowrpc.com"]);
+  assert.deepEqual(asked, ["base-mainnet.public.blastapi.io", "base.rpc.blxrbdn.com", "api.zan.top"]);
   for (const url of scanEndpoints) heads[host(url)] = "down";
   await assert.rejects(kitWatchRpc("eip155:8453", { fetchImpl, turn: 0 }).head(), /: HTTP 503$/u);
-  await assert.rejects(kitWatchRpc("eip155:8453", { fetchImpl, scanEndpoints: ["https://1rpc.io/base"] }).head(), /^Error: 1rpc\.io: HTTP 503$/u, "a single endpoint: its own error");
+  await assert.rejects(kitWatchRpc("eip155:8453", { fetchImpl, scanEndpoints: ["https://base.rpc.blxrbdn.com"] }).head(), /^Error: base\.rpc\.blxrbdn\.com: HTTP 503$/u, "a single endpoint: its own error");
 });
 
 test("head: rate-limited endpoints and the last fallback are not asked while two of the rotation answer, and a hung one costs seconds, not its timeout (2026-11-09 review)", async () => {
@@ -1145,9 +1145,9 @@ test("blocks: a batch rotates over the endpoints that accept its size, in even t
     return new Response(JSON.stringify(req.map((r) => ({ jsonrpc: "2.0", id: r.id, result: { number: r.params[0], timestamp: "0x1", transactions: [] } }))));
   }) as unknown as typeof fetch;
   const rpc = kitWatchRpc("eip155:8453", { fetchImpl, blockBatch: 10 });
-  for (let n = 1000; n < 1090; n += 10) await rpc.eachBlocks(n, n + 9, () => undefined);
-  // dRPC and meowrpc take at most 3 and 5 calls a batch: before this fix their turns went to the next endpoint (tenderly 5, the others 2).
-  assert.deepEqual(Object.fromEntries(served), { "base.gateway.tenderly.co": 3, "base-mainnet.public.blastapi.io": 3, "1rpc.io": 3 });
+  for (let n = 1000; n < 1120; n += 10) await rpc.eachBlocks(n, n + 9, () => undefined);
+  // dRPC, meowrpc and Sentio take at most 3, 5 and 5 calls a batch: before this fix their turns went to the next endpoint.
+  assert.deepEqual(Object.fromEntries(served), { "base.gateway.tenderly.co": 3, "base-mainnet.public.blastapi.io": 3, "base.rpc.blxrbdn.com": 3, "api.zan.top": 3 });
 });
 
 test("blocks: an endpoint limited by HTTP 429 leaves the rotation, so the others share its turns evenly (2026-11-07 review)", async () => {
@@ -1162,8 +1162,8 @@ test("blocks: an endpoint limited by HTTP 429 leaves the rotation, so the others
   }) as unknown as typeof fetch;
   const rpc = kitWatchRpc("eip155:8453", { fetchImpl, blockBatch: 10 });
   for (let n = 1000; n < 1300; n += 10) await rpc.eachBlocks(n, n + 9, () => undefined);
-  // Before this fix the limited endpoint kept its turns and handed each to the next one (blastapi 20, 1rpc 10).
-  assert.deepEqual(Object.fromEntries(served), { "base-mainnet.public.blastapi.io": 15, "1rpc.io": 15 });
+  // Before this fix the limited endpoint kept its turns and handed each to the next one.
+  assert.deepEqual(Object.fromEntries(served), { "base-mainnet.public.blastapi.io": 10, "base.rpc.blxrbdn.com": 10, "api.zan.top": 10 });
 });
 
 test("blocks: the first turn is the caller's (the cron passes the minute), so Ethereum's one batch a run reaches every rotating endpoint (2026-11-07 review)", async () => {
