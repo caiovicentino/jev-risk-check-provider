@@ -16,8 +16,11 @@ export type KitWatchRpc = {
   confirm: (block: number) => Promise<void>;
   /** Full blocks (transactions included), in order; a missing block throws (the cursor must not skip it). */
   blocks: (from: number, to: number) => Promise<RawBlock[]>;
-  /** The same, handed over batch by batch, so that each batch's bodies can be dropped once it is processed. */
-  eachBlocks: (from: number, to: number, onBatch: (blocks: RawBlock[]) => void) => Promise<void>;
+  /**
+   * The same, handed over batch by batch, so that each batch's bodies can be dropped once it is processed.
+   * Resolves to the last block handed over: `to`, or an earlier one (`from - 1` for none) when `halt` said to stop.
+   */
+  eachBlocks: (from: number, to: number, onBatch: (blocks: RawBlock[]) => void, halt?: () => boolean) => Promise<number>;
   /** The block batch the next request would ask for (follows the blocks' size): the cron keeps it for its next run. */
   blockBatchSize: () => number;
 };
@@ -32,12 +35,63 @@ const MAX_REQUESTS_PER_ENDPOINT = 4;
  */
 const BLOCK_BYTES_TARGET = 2_000_000;
 /**
- * The largest answer read. An Ethereum block is at most 10 MiB of RLP (EIP-7934), about 21 MB as
- * JSON, so a single block always fits; an answer past this is dropped unread, since a body of
- * hundreds of MB (a hostile or broken endpoint's) would end the isolate with the lease held
- * (2026-12-04 review).
+ * The largest block answer read. An Ethereum block is at most 8 MiB of RLP (EIP-7934: 10 MiB less
+ * a margin of 2), about 17 MB as JSON, so a single block always fits; an answer past this is
+ * dropped unread, since a body of hundreds of MB (a hostile or broken endpoint's) would end the
+ * isolate with the lease held (2026-12-04 review). The cap bounds the bytes, not what they parse
+ * into: a body within it made of nothing but empty arrays still takes several times the isolate's
+ * memory (2026-12-05 review), which only an endpoint that is hostile, not one that is broken, sends.
  */
 export const BODY_BYTES_MAX = 16 * BLOCK_BYTES_TARGET;
+/**
+ * The largest answer read to the other requests (2026-12-05 review: they shared the blocks' cap).
+ * A chain id and a head are a few dozen bytes. A request of 50 code reads is 2.5 MB when every
+ * contract is at the size limit (24,576 bytes, twice that as hex), and a block without its
+ * transactions is their hashes.
+ */
+export const ID_BYTES_MAX = 65_536;
+export const CALL_BYTES_MAX = 4 * BLOCK_BYTES_TARGET;
+
+/**
+ * Bytes asked of the body per read where the runtime can fill a buffer (`readAtLeast`, workerd).
+ * A plain reader hands the body over as the network delivered it, a few KB at a time, and each read
+ * is a turn of the event loop: about 300 blocks a minute on Base cost a run about three times the
+ * CPU that way (v0.6.31, measured in production on 2026-12-05).
+ */
+export const FILL_BYTES = 65_536;
+
+type BodyRead = { done: boolean; value?: Uint8Array | undefined };
+type BodyReader = { read: () => Promise<BodyRead>; cancel: () => Promise<void> };
+type FillingReader = { readAtLeast?: (min: number, view: Uint8Array) => Promise<BodyRead>; cancel: () => Promise<void>; releaseLock: () => void };
+
+/**
+ * A reader of `body` that fills up to `want()` bytes per read where the runtime can, and the plain
+ * reader elsewhere. The filling reader reuses one buffer: a read's bytes are gone at the next read.
+ */
+function bodyReader(body: ReadableStream<Uint8Array>, want: () => number): BodyReader {
+  let filling: FillingReader | undefined;
+  try {
+    filling = body.getReader({ mode: "byob" }) as unknown as FillingReader;
+  } catch {
+    filling = undefined;
+  }
+  const fill = filling?.readAtLeast?.bind(filling);
+  if (filling && fill) {
+    let buffer: ArrayBufferLike | undefined;
+    return {
+      read: async () => {
+        const size = want();
+        const read = await fill(size, new Uint8Array(buffer ?? new ArrayBuffer(FILL_BYTES), 0, size));
+        // The read hands its buffer back under the bytes; one of another size is not taken for the next.
+        buffer = read.value?.buffer.byteLength === FILL_BYTES ? read.value.buffer : undefined;
+        return read;
+      },
+      cancel: () => filling.cancel(),
+    };
+  }
+  filling?.releaseLock();
+  return body.getReader();
+}
 
 /** The body as text, read in chunks; null once it passes `max` bytes (the rest is not downloaded). */
 async function readBody(res: Response, max: number): Promise<string | null> {
@@ -46,19 +100,21 @@ async function readBody(res: Response, max: number): Promise<string | null> {
     return null;
   }
   if (!res.body) return res.text();
-  const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let text = "";
   let bytes = 0;
+  const reader = bodyReader(res.body, () => Math.min(FILL_BYTES, max - bytes + 1));
   for (;;) {
     const { done, value } = await reader.read();
-    if (done) break;
-    bytes += value.byteLength;
-    if (bytes > max) {
-      await reader.cancel().catch(() => undefined);
-      return null;
+    if (value?.byteLength) {
+      bytes += value.byteLength;
+      if (bytes > max) {
+        await reader.cancel().catch(() => undefined);
+        return null;
+      }
+      text += decoder.decode(value, { stream: true });
     }
-    text += decoder.decode(value, { stream: true });
+    if (done) break;
   }
   return text + decoder.decode();
 }
@@ -73,6 +129,8 @@ async function postBatch(doFetch: typeof fetch, url: string, requests: readonly 
   try {
     const res = await doFetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(requests.map((r, i) => ({ jsonrpc: "2.0", id: i + 1, ...r }))), signal: AbortSignal.timeout(timeoutMs) });
     if (!res.ok) {
+      // The refusal's body is not read, and not left open either (2026-12-05 review).
+      await res.body?.cancel().catch(() => undefined);
       onFail?.(`HTTP ${res.status}`);
       return null;
     }
@@ -130,7 +188,7 @@ export function kitWatchRpc(chain: WatchChain, opts: { fetchImpl?: typeof fetch;
         const size = BATCH_LIMITS[url] ?? READ_CHUNK;
         for (let s = 0, sent = 0; s < missing.length && sent < MAX_REQUESTS_PER_ENDPOINT && timeLeft(deadline) >= 150; s += size, sent++) {
           const part = missing.slice(s, s + size);
-          const answer = await postBatch(doFetch, url, part.map((j) => requests[j] as RpcRequest), timeLeft(deadline));
+          const answer = await postBatch(doFetch, url, part.map((j) => requests[j] as RpcRequest), timeLeft(deadline), undefined, CALL_BYTES_MAX);
           part.forEach((j, k) => {
             if (answer?.results[k] !== undefined) out[j] = answer.results[k];
           });
@@ -170,7 +228,7 @@ export function kitWatchRpc(chain: WatchChain, opts: { fetchImpl?: typeof fetch;
     // The chain id rides in the same request: a head from another chain, or from one that names none, is no answer.
     const ask = async (url: string, budgetMs = timeoutMs): Promise<number> => {
       let failure = "no answer";
-      const answer = await postBatch(doFetch, url, [{ method: "eth_chainId", params: [] }, { method: "eth_blockNumber", params: [] }], budgetMs, (reason) => void (failure = reason));
+      const answer = await postBatch(doFetch, url, [{ method: "eth_chainId", params: [] }, { method: "eth_blockNumber", params: [] }], budgetMs, (reason) => void (failure = reason), ID_BYTES_MAX);
       if (!answer) throw new Error(`${new URL(url).hostname}: ${failure}`);
       if (!learnChain(url, answer.results[0])) throw new Error(`${new URL(url).hostname}: names no chain`);
       const other = offChain(url);
@@ -235,7 +293,8 @@ export function kitWatchRpc(chain: WatchChain, opts: { fetchImpl?: typeof fetch;
       }
       if (!(await checkChain(url, timeLeft(deadline), why)) || deadline - Date.now() < 150) continue;
       const budget = timeLeft(deadline);
-      const answer = await postBatch(doFetch, url, [{ method: "eth_getBlockByNumber", params: [`0x${n.toString(16)}`, false] }], budget, (reason) => failed(url, reason, budget, why));
+      const answer = await postBatch(doFetch, url, [{ method: "eth_getBlockByNumber", params: [`0x${n.toString(16)}`, false] }], budget, (reason) => failed(url, reason, budget, why), CALL_BYTES_MAX);
+      if (answer) served(url);
       if (Number.parseInt((answer?.results[0] as { number?: string } | undefined)?.number ?? "", 16) === n) return;
       if (answer) why.push(`${host}: no block ${n}`);
     }
@@ -252,14 +311,24 @@ export function kitWatchRpc(chain: WatchChain, opts: { fetchImpl?: typeof fetch;
   // An endpoint that answered 429 is not asked for blocks again in this run: more requests would
   // only prolong its limit. Nor is one that timed out twice with seconds to answer: one that hangs
   // cost each batch it led its whole share of the budget, and a run could last as long as the lease
-  // (2026-11-11 review). Nor is one that answered a 5xx status twice: it is down, and kept every
-  // turn only to hand it to the next endpoint, which then served two shares (2026-12-04 review:
-  // bloXroute answered HTTP 503 to every request). A 4xx or an oversized answer is not counted: a
-  // smaller batch may get through. When every endpoint is limited the scan stops, and the next run resumes.
+  // (2026-11-11 review). Nor is one that answered a 5xx status twice in a row to a single request:
+  // it is down, and kept every turn only to hand it to the next endpoint, which then served two
+  // shares (2026-12-04 review: bloXroute answered HTTP 503 to every request). Two in a row to a
+  // batch take it out for batches of that size or more only (`refused`), since some endpoints
+  // refuse a large batch that way (dRPC, HTTP 500): the others share its turns at that size, and a
+  // split batch is still offered to it. A 5xx to a smaller request than the last starts the count
+  // again, and an answer in between ends it (2026-12-05 review: two 5xx anywhere in a run dropped
+  // an endpoint that a smaller batch would have used). A 4xx or an oversized answer is not counted:
+  // a smaller batch may get through. When every endpoint is limited the scan stops, and the next
+  // run resumes.
   const limited = new Map<string, string>();
   const timeouts = new Map<string, number>();
-  const unavailable = new Map<string, number>();
-  const failed = (url: string, reason: string, budgetMs: number, why: string[]) => {
+  const unavailable = new Map<string, { count: number; size: number }>();
+  const refused = new Map<string, number>();
+  const served = (url: string) => void unavailable.delete(url);
+  // The largest batch an endpoint is asked for: its known limit, and under what it refused in this run.
+  const batchLimit = (url: string) => Math.min(BATCH_LIMITS[url] ?? Number.POSITIVE_INFINITY, (refused.get(url) ?? Number.POSITIVE_INFINITY) - 1);
+  const failed = (url: string, reason: string, budgetMs: number, why: string[], size = 1) => {
     const host = new URL(url).hostname;
     why.push(`${host}: ${reason}`);
     if (reason === "HTTP 429") limited.set(url, `${host}: HTTP 429 earlier in this run`);
@@ -269,8 +338,11 @@ export function kitWatchRpc(chain: WatchChain, opts: { fetchImpl?: typeof fetch;
       if ((timeouts.get(url) as number) >= 2) limited.set(url, `${host}: timed out twice in this run`);
     }
     if (/^HTTP 5\d\d$/u.test(reason)) {
-      unavailable.set(url, (unavailable.get(url) ?? 0) + 1);
-      if ((unavailable.get(url) as number) >= 2) limited.set(url, `${host}: ${reason} twice in this run`);
+      const before = unavailable.get(url);
+      const count = before && size >= before.size ? before.count + 1 : 1;
+      unavailable.set(url, { count, size: Math.min(size, before?.size ?? size) });
+      if (count >= 2 && size <= 1) limited.set(url, `${host}: ${reason} twice in a row in this run`);
+      else if (count >= 2) refused.set(url, Math.min(size, refused.get(url) ?? size));
     }
   };
   // What each endpoint says its chain is, asked once a run (with the head, or before its first
@@ -294,8 +366,9 @@ export function kitWatchRpc(chain: WatchChain, opts: { fetchImpl?: typeof fetch;
   };
   const checkChain = async (url: string, budgetMs: number, why: string[]): Promise<boolean> => {
     if (!chainOf.has(url)) {
-      const answer = await postBatch(doFetch, url, [{ method: "eth_chainId", params: [] }], budgetMs, (reason) => failed(url, reason, budgetMs, why));
+      const answer = await postBatch(doFetch, url, [{ method: "eth_chainId", params: [] }], budgetMs, (reason) => failed(url, reason, budgetMs, why), ID_BYTES_MAX);
       if (!answer) return false;
+      served(url);
       if (!learnChain(url, answer.results[0])) {
         why.push(`${new URL(url).hostname}: names no chain`);
         return false;
@@ -311,7 +384,7 @@ export function kitWatchRpc(chain: WatchChain, opts: { fetchImpl?: typeof fetch;
   // starting each at the same endpoint would give it every Ethereum batch.
   let turn = Math.max(0, Math.trunc(opts.turn ?? 0));
   const scanOrder = (size = 1): string[] => {
-    const able = rotating.filter((u) => !limited.has(u) && !offChain(u) && size <= (BATCH_LIMITS[u] ?? Number.POSITIVE_INFINITY));
+    const able = rotating.filter((u) => !limited.has(u) && !offChain(u) && size <= batchLimit(u));
     const k = able.length ? turn++ % able.length : 0;
     return [...able.slice(k), ...able.slice(0, k), ...rotating.filter((u) => !able.includes(u)), ...lastResort];
   };
@@ -329,10 +402,11 @@ export function kitWatchRpc(chain: WatchChain, opts: { fetchImpl?: typeof fetch;
         why.push(`${host}: no time left`);
         break;
       }
-      if (numbers.length > (BATCH_LIMITS[url] ?? Number.POSITIVE_INFINITY)) continue;
+      if (numbers.length > batchLimit(url)) continue;
       if (!(await checkChain(url, timeLeft(deadline), why)) || timeLeft(deadline) < 150) continue;
       const budget = timeLeft(deadline);
-      const answer = await postBatch(doFetch, url, numbers.map((b) => ({ method: "eth_getBlockByNumber", params: [`0x${b.toString(16)}`, true] })), budget, (reason) => failed(url, reason, budget, why), maxBodyBytes);
+      const answer = await postBatch(doFetch, url, numbers.map((b) => ({ method: "eth_getBlockByNumber", params: [`0x${b.toString(16)}`, true] })), budget, (reason) => failed(url, reason, budget, why, numbers.length), maxBodyBytes);
+      if (answer) served(url);
       const blocks = (answer?.results ?? []) as Array<RawBlock | undefined>;
       if (answer && numbers.every((b, i) => Array.isArray(blocks[i]?.transactions) && Number.parseInt(blocks[i]?.number ?? "", 16) === b)) return { blocks: blocks as RawBlock[], bytes: answer.bytes };
       if (answer) why.push(`${host}: incomplete`);
@@ -344,8 +418,10 @@ export function kitWatchRpc(chain: WatchChain, opts: { fetchImpl?: typeof fetch;
   // not (a cron placed far from the RPCs downloads slowly), and the batch stays at most that size for
   // the rest of the run. A single block no endpoint serves ends the fetch: the cursor must not skip it.
   let ceiling = maxBatch;
-  const eachBlocks = async (from: number, to: number, onBatch: (blocks: RawBlock[]) => void): Promise<void> => {
+  const eachBlocks = async (from: number, to: number, onBatch: (blocks: RawBlock[]) => void, halt?: () => boolean): Promise<number> => {
     for (let n = from; n <= to; ) {
+      // The caller's time limit: no further batch is asked for, and the caller has every block before this one.
+      if (halt?.()) return n - 1;
       const numbers = Array.from({ length: Math.min(blockBatch, to - n + 1) }, (_, i) => n + i);
       let fetched: { blocks: RawBlock[]; bytes: number };
       try {
@@ -361,6 +437,7 @@ export function kitWatchRpc(chain: WatchChain, opts: { fetchImpl?: typeof fetch;
       blockBatch = Math.max(1, Math.min(ceiling, Math.floor((BLOCK_BYTES_TARGET * numbers.length) / Math.max(1, fetched.bytes))));
       n += numbers.length;
     }
+    return to;
   };
 
   const blocks = async (from: number, to: number): Promise<RawBlock[]> => {

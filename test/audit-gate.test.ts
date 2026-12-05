@@ -99,6 +99,21 @@ test("a package flagged through nothing, or with no severity the gate knows, fai
   }
 });
 
+test("a package whose severity and advisories disagree fails (2026-12-05 review)", () => {
+  // npm rates a package at its worst advisory, so it emits none of these; before this fix all four passed.
+  const GHSA = "https://github.com/advisories/GHSA-xxxx-yyyy-zzzz";
+  const itself: AuditReport = { vulnerabilities: { tar: { severity: "critical", nodes: ["node_modules/tar"], via: ["tar"] } } };
+  assert.deepEqual(gate(itself), ["tar (critical) at node_modules/tar: tar"], "flagged only through itself");
+  const cycle: AuditReport = { vulnerabilities: { tar: { severity: "critical", nodes: ["node_modules/tar"], via: ["minipass"] }, minipass: { severity: "critical", nodes: ["node_modules/minipass"], via: ["tar"] } } };
+  assert.equal(gate(cycle).length, 2, "a cycle that reaches no advisory");
+  const understated: AuditReport = { vulnerabilities: { tar: { severity: "critical", nodes: ["node_modules/tar"], via: [{ url: GHSA, severity: "low" }] } } };
+  assert.deepEqual(gate(understated), [`tar (critical) at node_modules/tar: ${GHSA}`], "a critical package whose only advisory is low");
+  const overstated: AuditReport = { vulnerabilities: { tar: { severity: "moderate", nodes: ["node_modules/tar"], via: [{ url: GHSA, severity: "critical" }] } } };
+  assert.deepEqual(gate(overstated), [`tar (moderate) at node_modules/tar: ${GHSA}`], "a moderate package that holds a critical advisory");
+  // A lesser package flagged through nothing is not read either.
+  assert.equal(gate({ vulnerabilities: { tar: { severity: "low", nodes: ["node_modules/tar"], via: [] } } }).length, 1);
+});
+
 test("run through a symlink, the gate still audits: it never exits 0 without a report", () => {
   const dir = mkdtempSync(join(tmpdir(), "audit-gate-"));
   try {

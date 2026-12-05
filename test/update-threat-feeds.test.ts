@@ -27,13 +27,39 @@ test("commit lookup: sends the token when one is set, and none otherwise", async
   assert.deepEqual(without.calls.map((c) => c.authorization), [undefined]);
   await headCommit("MetaMask/eth-phishing-detect", "", without.doFetch);
   assert.equal(without.calls[1]?.authorization, undefined, "an empty token is no token");
+  // "No token" is the caller's to say: with GITHUB_TOKEN set in the shell, an omitted one took the environment's (2026-12-05 review).
+  const saved = process.env.GITHUB_TOKEN;
+  process.env.GITHUB_TOKEN = "from-the-environment";
+  try {
+    await headCommit("MetaMask/eth-phishing-detect", undefined, without.doFetch);
+  } finally {
+    if (saved === undefined) delete process.env.GITHUB_TOKEN;
+    else process.env.GITHUB_TOKEN = saved;
+  }
+  assert.equal(without.calls[2]?.authorization, undefined);
+  // So each of the script's lookups names the environment's token itself: one that passed none would share the runner's rate limit.
+  const source = readFileSync(new URL("../scripts/update-threat-feeds.ts", import.meta.url), "utf8");
+  const lookups = [...source.matchAll(/await headCommit\(([^)]*)\)/gu)].map((m) => m[1]);
+  assert.deepEqual(lookups, ["MM_REPO, process.env.GITHUB_TOKEN", "FORTA_REPO, process.env.GITHUB_TOKEN", "SS_REPO, process.env.GITHUB_TOKEN"]);
 });
 
 test("commit lookup: a token GitHub refuses is dropped and the lookup made once more without it (2026-12-04 review)", async () => {
   // Before this fix an expired token in a maintainer's shell failed a lookup that needs none.
-  const refused = stub((call) => (call.authorization ? new Response("Bad credentials", { status: 401 }) : commit()));
-  assert.equal((await headCommit("MetaMask/eth-phishing-detect", "expired", refused.doFetch)).sha, SHA);
+  let cancelled = 0;
+  const refusal = () => new Response(new ReadableStream({ cancel: () => void cancelled++ }), { status: 401 });
+  const refused = stub((call) => (call.authorization ? refusal() : commit()));
+  const warned: string[] = [];
+  const warn = console.warn;
+  console.warn = (...args: unknown[]) => void warned.push(args.join(" "));
+  try {
+    assert.equal((await headCommit("MetaMask/eth-phishing-detect", "expired", refused.doFetch)).sha, SHA);
+  } finally {
+    console.warn = warn;
+  }
   assert.deepEqual(refused.calls.map((c) => c.authorization), ["Bearer expired", undefined]);
+  assert.equal(cancelled, 1, "the refusal's body is not left open");
+  // The refusal is said, without the token: the lookup now shares the address's rate limit (2026-12-05 review).
+  assert.deepEqual(warned, ["MetaMask/eth-phishing-detect commit lookup: GitHub refused the token (HTTP 401); asking again without one"]);
   // Any other failure is not retried: a rate limit (403) would only be made worse.
   for (const status of [403, 429, 500]) {
     const failing = stub(() => new Response("no", { status }));

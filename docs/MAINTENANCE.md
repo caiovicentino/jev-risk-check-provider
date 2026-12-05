@@ -20,7 +20,8 @@ The lead agent's daily routine for x402check: check production and the repositor
    - GitHub: CI on main, the feeds workflow, CodeQL and Dependabot alerts, open PRs, the release of the deployed version, new comments in the AGENTS.md §2.6 threads, and any thread whose last comment is someone else's, newer than ours and than its `readThrough` (reported daily until answered or recorded in §2.6);
    - the deployed commit against main, and the embedded OFAC snapshot against the published release;
    - money: new settlements (KV `st:*`), each payer read on-chain, outside payments with the caller's user agent, payments settled for a client who left (`undelivered`: a verdict reaches its payer on a resend of the same payment within a day, and the record then says `delivered: "resent"`; a credit token lost that way is the owner's to make right), and the probe budget;
-   - npm versions against the repository.
+   - npm versions against the repository;
+   - the Worker's CPU (Cloudflare's analytics): the last whole day against the median of the days before it. A day at 1.5 times that median, or a failed invocation, is a `WARN` (`worker.cpu`): compare the hours with the deploys. v0.6.31 tripled the kit watch's CPU, nothing failed, and no check said so until this one (v0.6.32). A rise that stays stops warning after about four days, once the days before it are raised too: act on the first warning.
 3. **Regression.** Run the four suites (AGENTS.md §3.1) and the Worker bundle dry-run (`cd deploy && ../node_modules/.bin/wrangler deploy --dry-run --outdir <tmp>`) on `origin/main`.
 4. **Review.** If main has code commits since the last run, review their diff for correctness and security (a subagent review). Docs-only changes need no review.
 5. **Weekly, on Mondays:**

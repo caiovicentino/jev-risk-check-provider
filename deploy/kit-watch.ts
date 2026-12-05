@@ -74,6 +74,15 @@ export const LEASE_MS = 5 * 60 * 1000;
  */
 export const RUN_BUDGET_MS = LEASE_MS / 2;
 /**
+ * A run fetches no block once it has lasted this long: the segment under way ends at its last
+ * batch fetched, and the next run goes on from there. The budget alone left that segment
+ * unbounded: 10 batches of up to 15 s each, more once a batch is split (2026-12-05 review). The
+ * minute left is for the batch in flight and the run's writes. Each chain has its slice of this
+ * limit (`runKitWatch`). A run's other work (the head, the queued reads, the probes) is bounded by
+ * counts, not by this clock.
+ */
+export const RUN_LIMIT_MS = LEASE_MS - 60_000;
+/**
  * The coverage accounting the stats follow (provider 0.6.4): every hole counted, and the start of
  * the current unbroken coverage kept. Stats from before it are migrated once (`scanChain`).
  */
@@ -158,9 +167,11 @@ const blockOf = (p: PendingRead) => (p.creation ?? p.authorization)?.block ?? -1
 
 /** What a run reads for a chain before scanning it, in the run's one round of KV reads. */
 type ChainInputs = { delegatesRaw: string | null; queueRaw: string | null };
+/** A chain's part of the run's time: `spent` once no segment may start (after `shareMs`), `over` once no block may be fetched (`limitMs` into the run). */
+type ChainTime = { spent: () => boolean; over: () => boolean; shareMs: number; limitMs: number };
 
 /** One chain: queued reads, then cursor → scan → watchlist, delegates, learned families. Returns those families and the chain's verdicts. */
-async function scanChain(env: WorkerEnv, chain: WatchChain, families: FamilyIndex, stats: KitWatchStats, inputs: ChainInputs, opts: { fetchImpl?: typeof fetch | undefined; now: number; spent?: () => boolean }): Promise<{ learned: Family[]; verdicts: Iterable<DelegateVerdict> }> {
+async function scanChain(env: WorkerEnv, chain: WatchChain, families: FamilyIndex, stats: KitWatchStats, inputs: ChainInputs, opts: { fetchImpl?: typeof fetch | undefined; now: number; time?: ChainTime }): Promise<{ learned: Family[]; verdicts: Iterable<DelegateVerdict> }> {
   const kv = env.RATE;
   if (!kv) return { learned: [], verdicts: [] };
   const plan = PLAN[chain];
@@ -250,15 +261,23 @@ async function scanChain(env: WorkerEnv, chain: WatchChain, families: FamilyInde
   let scannedTo = from - 1;
   let blockError: string | null = null;
   for (let n = from; n <= to; n += plan.segment) {
-    if (opts.spent?.()) {
-      blockError = `the run's time budget (${RUN_BUDGET_MS / 1000} s) was spent before block ${n}`;
+    if (opts.time?.spent()) {
+      blockError = `this chain's share of the run's time budget (${Math.round(opts.time.shareMs / 1000)} s) was spent before block ${n}`;
       break;
     }
-    const end = Math.min(to, n + plan.segment - 1);
+    let end = Math.min(to, n + plan.segment - 1);
     const act = newActivity();
     try {
       // Each batch's block bodies are dropped once its activity is taken: full blocks are large.
-      await rpc.eachBlocks(n, end, (blocks) => void addBlocks(act, blocks, chain, settled, sampled));
+      const reached = await rpc.eachBlocks(n, end, (blocks) => void addBlocks(act, blocks, chain, settled, sampled), opts.time?.over);
+      if (reached < end) {
+        // The limit came with the segment under way: the blocks fetched are scanned as a shorter
+        // segment. Giving them up would leave a chain whose endpoints are slow at the same block,
+        // run after run (2026-12-05 review of this fix).
+        blockError = `blocks ${reached + 1}-${end} not fetched: the run had lasted ${Math.round((opts.time?.limitMs ?? 0) / 1000)} s, this chain's limit`;
+        if (reached < n) break;
+        end = reached;
+      }
     } catch (err) {
       blockError = String(err).slice(0, 700);
       break;
@@ -272,6 +291,7 @@ async function scanChain(env: WorkerEnv, chain: WatchChain, families: FamilyInde
     queue.push(...res.pending);
     hole(res.holes.count, res.holes.block);
     scannedTo = end;
+    if (blockError) break;
   }
   // One entry per read; a full queue gives way at its oldest reads.
   const seen = new Set<string>();
@@ -386,7 +406,17 @@ export async function runKitWatch(env: WorkerEnv, opts: { fetchImpl?: typeof fet
   // The time budget follows the real clock, whatever `now` the caller gave the run.
   const clock = opts.clock ?? (() => Date.now());
   const started = clock();
-  const spent = () => clock() - started >= RUN_BUDGET_MS;
+  // Each chain gets an equal share of what is left of the budget when its turn comes, and never
+  // less than an equal share of the whole: with one budget for the run, a slow chain scanned first
+  // left the other no segment at all, run after run (2026-12-05 review). Its segment under way
+  // ends at the end of its slice of the run's limit (of two chains, the first at half of it, the
+  // last at the limit itself), so the chains after it keep theirs.
+  const timeFor = (i: number): ChainTime => {
+    const at = clock();
+    const shareMs = Math.max(RUN_BUDGET_MS / WATCH_CHAINS.length, (started + RUN_BUDGET_MS - at) / (WATCH_CHAINS.length - i));
+    const limitMs = (RUN_LIMIT_MS * (i + 1)) / WATCH_CHAINS.length;
+    return { spent: () => clock() >= at + shareMs, over: () => clock() >= started + limitMs, shareMs, limitMs };
+  };
   // One round of KV reads for the whole run (a cron placed far away pays ~0.3 s per round): the
   // lease, the stats, the families, and each chain's delegates and queue.
   const [leaseRaw, statsRaw, registryRaw, learnedRaw, ...chainRaw] = await Promise.all([
@@ -411,7 +441,7 @@ export async function runKitWatch(env: WorkerEnv, opts: { fetchImpl?: typeof fet
     for (const [i, chain] of WATCH_CHAINS.entries()) {
       try {
         const inputs = { delegatesRaw: chainRaw[2 * i] ?? null, queueRaw: chainRaw[2 * i + 1] ?? null };
-        const scanned = await scanChain(env, chain, families, stats, inputs, { fetchImpl: opts.fetchImpl, now, spent });
+        const scanned = await scanChain(env, chain, families, stats, inputs, { fetchImpl: opts.fetchImpl, now, time: timeFor(i) });
         newlyLearned.push(...scanned.learned);
         verdicts.push(...scanned.verdicts);
       } catch (err) {

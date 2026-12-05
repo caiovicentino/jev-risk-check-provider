@@ -6,10 +6,10 @@ import { test } from "node:test";
 import assert from "node:assert";
 import { privateKeyToAccount } from "viem/accounts";
 import { codeFacts } from "../src/code-fingerprint.js";
-import { kitWatchRpc } from "../src/kit-watch-rpc.js";
+import { CALL_BYTES_MAX, FILL_BYTES, ID_BYTES_MAX, kitWatchRpc } from "../src/kit-watch-rpc.js";
 import { RPC_ENDPOINTS, SCAN_ENDPOINTS, SIMULATION_ENDPOINTS } from "../src/rpc.js";
 import { addBlocks, backfillFamilies, indexFamilies, MAX_AUTHORIZATIONS_PER_SCAN, mergeEntries, newActivity, PROBE_CANDIDATES, replacesEntry, rescanPending, sampledDelegates, scanActivity, scanBlocks, settledDelegates, settleForwarders, type DelegateVerdict, type Family, type PendingRead, type RawAuthorization, type RawBlock, type ScanDeps, type SimulateCall, type WatchEntry } from "../src/kit-watch.js";
-import { COVERAGE_V, coverageOf, DAILY_WRITE_BUDGET, kitWatchLookup, kitWatchStatus, KW, LEASE_MS, LEGACY_DROPPED_READS, PENDING_MAX, RUN_BUDGET_MS, runKitWatch, type ChainStats, type KitWatchStats } from "../deploy/kit-watch.js";
+import { COVERAGE_V, coverageOf, DAILY_WRITE_BUDGET, kitWatchLookup, kitWatchStatus, KW, LEASE_MS, LEGACY_DROPPED_READS, PENDING_MAX, RUN_BUDGET_MS, RUN_LIMIT_MS, runKitWatch, type ChainStats, type KitWatchStats } from "../deploy/kit-watch.js";
 import type { KVNamespace } from "../deploy/runtime.js";
 
 const hex20 = (n: number) => n.toString(16).padStart(40, "0");
@@ -1210,8 +1210,126 @@ test("blocks: an endpoint that answers a 5xx status twice leaves the rotation fo
   // When the only endpoints left are down, the fetch fails at once and says why.
   const down = (async (_url: string, init: RequestInit) => chainCheck(init, 8453) ?? new Response("busy", { status: 502 })) as unknown as typeof fetch;
   const alone = kitWatchRpc("eip155:8453", { fetchImpl: down, blockBatch: 2, scanEndpoints: ["https://base.rpc.blxrbdn.com"] });
+  // The pair is split first (a 5xx to a smaller request starts the count again); two single blocks refused end it.
   await assert.rejects(alone.eachBlocks(1, 2, () => undefined), /^Error: blocks 1-1 unavailable \(base\.rpc\.blxrbdn\.com: HTTP 502\)$/u);
-  await assert.rejects(alone.eachBlocks(1, 2, () => undefined), /^Error: blocks 1-1 unavailable \(base\.rpc\.blxrbdn\.com: HTTP 502 twice in this run\)$/u);
+  await assert.rejects(alone.eachBlocks(1, 2, () => undefined), /^Error: blocks 1-1 unavailable \(base\.rpc\.blxrbdn\.com: HTTP 502\)$/u);
+  await assert.rejects(alone.eachBlocks(1, 2, () => undefined), /^Error: blocks 1-1 unavailable \(base\.rpc\.blxrbdn\.com: HTTP 502 twice in a row in this run\)$/u);
+});
+
+test("blocks: a 5xx that refuses a batch's size, or one between answers, does not take the endpoint out (2026-12-05 review)", async () => {
+  // Before this fix two 5xx anywhere in a run did: an endpoint that answers HTTP 500 to a large
+  // batch (dRPC) was dropped at the second split, where v0.6.30 went on to read every block from it.
+  const sizes: string[] = [];
+  const bySize = (async (_url: string, init: RequestInit) => {
+    const checked = chainCheck(init, 8453);
+    if (checked) return checked;
+    const req = JSON.parse(String(init.body)) as Req[];
+    sizes.push(`${req.length}:${req.length > 3 ? 500 : 200}`);
+    if (req.length > 3) return new Response("batch too large", { status: 500 });
+    return new Response(JSON.stringify(req.map((r) => ({ jsonrpc: "2.0", id: r.id, result: { number: r.params[0], timestamp: "0x1", transactions: [] } }))));
+  }) as unknown as typeof fetch;
+  const got: number[] = [];
+  await kitWatchRpc("eip155:8453", { fetchImpl: bySize, blockBatch: 10, scanEndpoints: ["https://unlisted-limit.example"] }).eachBlocks(1, 20, (blocks) => void got.push(...blocks.map((b) => Number.parseInt(b.number, 16))));
+  assert.deepEqual(got, Array.from({ length: 20 }, (_, i) => 1 + i), "every block, in order");
+  assert.deepEqual(sizes, ["10:500", "5:500", ...Array.from({ length: 10 }, () => "2:200")], "10 and 5 are refused, 2 gets through, and the batch stays there");
+  // A 5xx now and then, with answers in between: the only endpoint is kept for the whole run.
+  let asked = 0;
+  const flaky = (async (_url: string, init: RequestInit) => {
+    const checked = chainCheck(init, 8453);
+    if (checked) return checked;
+    const req = JSON.parse(String(init.body)) as Req[];
+    asked++;
+    if (asked === 3 || asked === 40) return new Response("bad gateway", { status: 502 });
+    return new Response(JSON.stringify(req.map((r) => ({ jsonrpc: "2.0", id: r.id, result: { number: r.params[0], timestamp: "0x1", transactions: [] } }))));
+  }) as unknown as typeof fetch;
+  let blocks = 0;
+  await kitWatchRpc("eip155:8453", { fetchImpl: flaky, blockBatch: 10, scanEndpoints: ["https://only.example"] }).eachBlocks(1, 300, (batch) => void (blocks += batch.length));
+  assert.equal(blocks, 300, "before, the second 502 ended the scan at the 200th block or so");
+  // The same size refused twice in a row, with other endpoints serving: out for the run, as before.
+  const turns = new Map<string, number>();
+  const down = (async (url: string, init: RequestInit) => {
+    const checked = chainCheck(init, 1);
+    if (checked) return checked;
+    const req = JSON.parse(String(init.body)) as Req[];
+    turns.set(host(url), (turns.get(host(url)) ?? 0) + 1);
+    if (host(url) === "mainnet.gateway.tenderly.co") return new Response("down", { status: 503 });
+    return new Response(JSON.stringify(req.map((r) => ({ jsonrpc: "2.0", id: r.id, result: { number: r.params[0], timestamp: "0x1", transactions: [] } }))));
+  }) as unknown as typeof fetch;
+  const rpc = kitWatchRpc("eip155:1", { fetchImpl: down, blockBatch: 5, scanEndpoints: ETH_SCAN });
+  for (let n = 100; n < 200; n += 5) await rpc.eachBlocks(n, n + 4, () => undefined);
+  assert.equal(turns.get("mainnet.gateway.tenderly.co"), 2, "asked twice, then no more");
+  // Two 5xx to requests of one size with an answer in between: the endpoint keeps its turns.
+  let blast = 0;
+  const twice = (async (url: string, init: RequestInit) => {
+    const checked = chainCheck(init, 1);
+    if (checked) return checked;
+    const req = JSON.parse(String(init.body)) as Req[];
+    if (host(url) === "eth-mainnet.public.blastapi.io" && (++blast === 2 || blast === 4)) return new Response("bad gateway", { status: 502 });
+    return new Response(JSON.stringify(req.map((r) => ({ jsonrpc: "2.0", id: r.id, result: { number: r.params[0], timestamp: "0x1", transactions: [] } }))));
+  }) as unknown as typeof fetch;
+  const kept = kitWatchRpc("eip155:1", { fetchImpl: twice, blockBatch: 5, scanEndpoints: ETH_SCAN });
+  for (let n = 100; n < 200; n += 5) await kept.eachBlocks(n, n + 4, () => undefined);
+  assert.ok(blast > 6, `still asked after its second 502 (${blast} requests)`);
+  // An endpoint that refused a batch's size twice in a row is out for that size only. When the
+  // others are then rate-limited, the split batch is still offered to it: before, it was out for
+  // the run, every endpoint counted as limited, and the scan stopped without a split, run after run.
+  const sent: string[] = [];
+  let tenderly = 0;
+  const mixed = (async (url: string, init: RequestInit) => {
+    const checked = chainCheck(init, 1);
+    if (checked) return checked;
+    const req = JSON.parse(String(init.body)) as Req[];
+    const ok = () => new Response(JSON.stringify(req.map((r) => ({ jsonrpc: "2.0", id: r.id, result: { number: r.params[0], timestamp: "0x1", transactions: [] } }))));
+    if (host(url) === "eth-mainnet.public.blastapi.io") {
+      sent.push(`${req.length}:${req.length > 3 ? 500 : 200}`);
+      return req.length > 3 ? new Response("batch too large", { status: 500 }) : ok();
+    }
+    return host(url) === "mainnet.gateway.tenderly.co" && ++tenderly <= 3 ? ok() : new Response("rate limited", { status: 429 });
+  }) as unknown as typeof fetch;
+  const read: number[] = [];
+  await kitWatchRpc("eip155:1", { fetchImpl: mixed, blockBatch: 10, scanEndpoints: ETH_SCAN }).eachBlocks(100, 199, (blocks) => void read.push(...blocks.map((b) => Number.parseInt(b.number, 16))));
+  assert.deepEqual(read, Array.from({ length: 100 }, (_, i) => 100 + i), "every block, in order");
+  assert.deepEqual(sent.slice(0, 4), ["10:500", "10:500", "5:500", "2:200"], "refused at 10 twice, then offered the split batches");
+  assert.ok(sent.slice(4).every((s) => s === "2:200"), sent.join(" "));
+  // An answer to a chain id or to a head's confirmation ends the count as well: a 5xx before it and one after are not two in a row.
+  for (const first of ["id", "header"] as const) {
+    const seen = { id: 0, header: 0, blocks: 0 };
+    const tens: number[] = [];
+    const between = (async (url: string, init: RequestInit) => {
+      const req = JSON.parse(String(init.body)) as Req[];
+      const kind = req[0]?.method === "eth_chainId" ? "id" : req[0]?.params[1] === false ? "header" : "blocks";
+      if (host(url) === "eth-mainnet.public.blastapi.io") {
+        const nth = ++seen[kind];
+        if (kind === "blocks") tens.push(req.length);
+        if (nth === 1 && (kind === first || kind === "blocks")) return new Response("down", { status: 503 });
+      }
+      return chainCheck(init, 1) ?? new Response(JSON.stringify(req.map((r) => ({ jsonrpc: "2.0", id: r.id, result: { number: r.params[0], timestamp: "0x1", transactions: [] } }))));
+    }) as unknown as typeof fetch;
+    const rpc = kitWatchRpc("eip155:1", { fetchImpl: between, blockBatch: 10, scanEndpoints: ETH_SCAN });
+    if (first === "header") for (const n of [100, 101]) await rpc.confirm(n);
+    await rpc.eachBlocks(100, 199, () => undefined);
+    assert.deepEqual([seen.id, seen.header], first === "id" ? [2, 0] : [1, 2], `a 503 to its first ${first} request, an answer to the next`);
+    assert.ok(tens.length > 2 && tens.every((n) => n === 10), `after a 503 to its ${first} request, an answer, and one 503 to 10 blocks, it is asked for 10 again (${tens.join(",")})`);
+  }
+  // An endpoint that is down is asked down to a single block, twice, and then no more. Each refusal's body is cancelled, not left open.
+  let open = 0;
+  const large = (async (_url: string, init: RequestInit) => chainCheck(init, 1) ?? new Response(new ReadableStream({ start: () => void open++, cancel: () => void open-- }), { status: 503 })) as unknown as typeof fetch;
+  const errors: string[] = [];
+  let requests = 0;
+  const counted = (async (url: string, init: RequestInit) => {
+    if (!chainCheck(init, 1)) requests++;
+    return large(url, init);
+  }) as unknown as typeof fetch;
+  const sole = kitWatchRpc("eip155:1", { fetchImpl: counted, blockBatch: 4, batch: 4, scanEndpoints: ["https://eth-mainnet.public.blastapi.io"] });
+  for (let i = 0; i < 4; i++) await sole.eachBlocks(100, 103, () => undefined).catch((err: unknown) => void errors.push(String(err)));
+  assert.equal(requests, 4, "4 blocks, 2, 1 and 1 again");
+  assert.equal(open, 0, "no refusal's body is left open");
+  assert.deepEqual(errors, [
+    "Error: blocks 100-100 unavailable (eth-mainnet.public.blastapi.io: HTTP 503)",
+    "Error: blocks 100-100 unavailable (eth-mainnet.public.blastapi.io: HTTP 503)",
+    "Error: blocks 100-100 unavailable (eth-mainnet.public.blastapi.io: HTTP 503 twice in a row in this run)",
+    "Error: blocks 100-100 unavailable (eth-mainnet.public.blastapi.io: HTTP 503 twice in a row in this run)",
+  ]);
 });
 
 test("blocks: an answer past the size cap is dropped unread and the batch is split; no endpoint leaves the run for it (2026-12-04 review)", async () => {
@@ -1240,8 +1358,129 @@ test("blocks: an answer past the size cap is dropped unread and the batch is spl
   assert.deepEqual(sizes, [4, 4, 4, 2, 2, 2, 2, 2], "4 is too large at all three endpoints; 2 gets through, and all three are still asked");
   assert.ok(pulled <= 3 * 8, `each oversized body is left after about 5 KB (${pulled} chunks of 1 KB read in all)`);
   // A single block past the cap fails, and says so; a declared length past it is not read at all.
-  const huge = (async (url: string, init: RequestInit) => chainCheck(init, 1) ?? (url.includes("tenderly") ? new Response("x".repeat(6000), { headers: { "content-length": "6000" } }) : new Response(endless()))) as unknown as typeof fetch;
+  const declared = { pulled: 0, cancelled: 0 };
+  const unread = () =>
+    new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          declared.pulled++;
+          controller.enqueue(new Uint8Array(1024).fill(0x20));
+        },
+        cancel: () => void declared.cancelled++,
+      },
+      { highWaterMark: 0 },
+    );
+  const huge = (async (url: string, init: RequestInit) => chainCheck(init, 1) ?? (url.includes("tenderly") ? new Response(unread(), { headers: { "content-length": "6000" } }) : new Response(endless()))) as unknown as typeof fetch;
   await assert.rejects(kitWatchRpc("eip155:1", { fetchImpl: huge, blockBatch: 1, scanEndpoints: ETH_SCAN, maxBodyBytes: 5000 }).eachBlocks(100, 100, () => undefined), /^Error: blocks 100-100 unavailable \((?:[a-z0-9.-]+: answer over 5000 bytes(?:; )?){3}\)$/u);
+  assert.deepEqual(declared, { pulled: 0, cancelled: 1 }, "no chunk of the body with a declared length is read, and it is cancelled");
+});
+
+test("cron: a chain's error keeps what every endpoint answered, the longest reasons included (2026-12-04 review)", async () => {
+  // Nine endpoints that each answered `HTTP 429 earlier in this run` take about 500 characters; 400 cut them.
+  const kv = seeded();
+  const stub = chainStub({ head: 800 });
+  const base = SCAN_ENDPOINTS["eip155:8453"] ?? [];
+  // One endpoint serves Base's blocks up to 499 and is rate-limited after; every other one is rate-limited from the start.
+  const limited = (async (url: string, init: RequestInit) => {
+    const req = JSON.parse(String(init.body)) as Req | Req[];
+    const blocks = Array.isArray(req) ? req.filter((r) => r.method === "eth_getBlockByNumber" && r.params[1] === true).map((r) => Number.parseInt(String(r.params[0]), 16)) : [];
+    if (CHAIN_OF_URL.get(url) === 8453 && blocks.length && (url !== base[0] || blocks.some((n) => n >= 500))) return new Response("rate limited", { status: 429 });
+    return stub(url, init);
+  }) as unknown as typeof fetch;
+  const stats = (await runKitWatch({ RATE: kv }, { fetchImpl: limited, now: T })) as KitWatchStats;
+  const error = stats.chains["eip155:8453"]?.error ?? "";
+  assert.match(error, /^Error: blocks \d+-\d+ unavailable \(.*\)$/u, "the whole reason, to its closing bracket");
+  assert.equal(error.split("; ").length, base.length, "one reason per endpoint");
+  assert.equal(error.split("HTTP 429 earlier in this run").length - 1, base.length - 1);
+  assert.ok(error.length > 400 && error.length <= 700, `${error.length} characters`);
+});
+
+test("reads: a chain id, a head and a code read have caps of their own, far under a block answer's (2026-12-05 review)", async () => {
+  // Before this fix every request read up to the blocks' 32 MB, though a head is a few dozen bytes.
+  const padded = (req: Req[], bytes: number) => new Response(JSON.stringify(req.map((r) => ({ jsonrpc: "2.0", id: r.id, result: r.method === "eth_chainId" ? "0x1" : "0x64", pad: "a".repeat(Math.ceil(bytes / req.length)) }))));
+  const heads = (async (_url: string, init: RequestInit) => padded(JSON.parse(String(init.body)) as Req[], ID_BYTES_MAX)) as unknown as typeof fetch;
+  await assert.rejects(kitWatchRpc("eip155:1", { fetchImpl: heads, scanEndpoints: ETH_SCAN, headGraceMs: 0 }).head(), new RegExp(`: answer over ${ID_BYTES_MAX} bytes$`, "u"));
+  const ids = (async (_url: string, init: RequestInit) => {
+    const req = JSON.parse(String(init.body)) as Req[];
+    return req.length === 1 && req[0]?.method === "eth_chainId" ? padded(req, ID_BYTES_MAX) : new Response(JSON.stringify(req.map((r) => ({ jsonrpc: "2.0", id: r.id, result: { number: r.params[0], timestamp: "0x1", transactions: [] } }))));
+  }) as unknown as typeof fetch;
+  await assert.rejects(kitWatchRpc("eip155:1", { fetchImpl: ids, blockBatch: 1, scanEndpoints: ETH_SCAN }).eachBlocks(100, 100, () => undefined), new RegExp(`^Error: blocks 100-100 unavailable \\((?:[a-z0-9.-]+: answer over ${ID_BYTES_MAX} bytes(?:; )?){3}\\)$`, "u"));
+  // A code read past its cap is left, and the next endpoint is asked.
+  let asked = 0;
+  const codes = (async (_url: string, init: RequestInit) => {
+    const req = JSON.parse(String(init.body)) as Req[];
+    return asked++ === 0 ? padded(req, CALL_BYTES_MAX) : new Response(JSON.stringify(req.map((r) => ({ jsonrpc: "2.0", id: r.id, result: "0x6001" }))));
+  }) as unknown as typeof fetch;
+  assert.deepEqual(await kitWatchRpc("eip155:1", { fetchImpl: codes }).call([{ method: "eth_getCode", params: [addr(1), "latest"] }]), ["0x6001"]);
+  assert.equal(asked, 2);
+  // So is the block that confirms a head (asked for without its transactions).
+  const headers = (async (_url: string, init: RequestInit) => {
+    const req = JSON.parse(String(init.body)) as Req[];
+    return req[0]?.method === "eth_chainId" ? padded(req, 0) : new Response(JSON.stringify(req.map((r) => ({ jsonrpc: "2.0", id: r.id, result: { number: r.params[0], pad: "a".repeat(CALL_BYTES_MAX) } }))));
+  }) as unknown as typeof fetch;
+  await assert.rejects(kitWatchRpc("eip155:1", { fetchImpl: headers, scanEndpoints: ETH_SCAN }).confirm(100), new RegExp(`^Error: block 100 not served by an endpoint other than the head's \\((?:[a-z0-9.-]+: answer over ${CALL_BYTES_MAX} bytes(?:; )?)+\\)$`, "u"));
+  assert.ok(ID_BYTES_MAX < CALL_BYTES_MAX);
+});
+
+test("blocks: where the runtime fills a buffer the body is read FILL_BYTES at a time, a character split between two reads survives, and the cap still holds (2026-12-05)", async () => {
+  // Before this fix the body was read as the network delivered it, a few KB per read: in production
+  // a run's CPU went to about three times what it was (v0.6.31).
+  const asked: number[] = [];
+  let allocated = 0;
+  let cancelled = 0;
+  /**
+   * A body as workerd gives it: `readAtLeast` takes the view's buffer (it is detached) and hands
+   * the bytes back over a new one; the end is told with the last bytes, or after them.
+   */
+  const filling = (bytes: Uint8Array, end: "with" | "after") => {
+    let offset = 0;
+    let handed: ArrayBuffer | undefined;
+    const body = {
+      getReader: (options?: { mode?: string }) => {
+        assert.equal(options?.mode, "byob");
+        return {
+          readAtLeast: async (min: number, view: Uint8Array) => {
+            assert.equal(view.byteLength, min, "the view is the size asked for");
+            asked.push(min);
+            if (view.buffer !== handed) allocated++;
+            const part = bytes.subarray(offset, offset + min);
+            view.set(part);
+            offset += part.byteLength;
+            const taken = structuredClone(view.buffer as ArrayBuffer, { transfer: [view.buffer as ArrayBuffer] });
+            handed = taken;
+            return { done: end === "with" ? offset >= bytes.byteLength : part.byteLength === 0, value: new Uint8Array(taken, 0, part.byteLength) };
+          },
+          cancel: async () => void cancelled++,
+          releaseLock: () => assert.fail("a reader that fills is kept"),
+        };
+      },
+    };
+    return { ok: true, status: 200, headers: new Headers(), body } as unknown as Response;
+  };
+  const answer = (id: number, extra: string) => JSON.stringify([{ jsonrpc: "2.0", id, result: { number: "0x64", timestamp: "0x1", transactions: [], extra } }]);
+  const lead = new TextEncoder().encode(answer(1, "")).byteLength - '"}}]'.length;
+  const extra = `${"a".repeat(FILL_BYTES - 1 - lead)}é${"b".repeat(100)}`;
+  for (const end of ["with", "after"] as const) {
+    asked.length = 0;
+    allocated = 0;
+    const fetchImpl = (async (_url: string, init: RequestInit) => chainCheck(init, 1) ?? filling(new TextEncoder().encode(answer((JSON.parse(String(init.body)) as Req[])[0]?.id ?? 0, extra)), end)) as unknown as typeof fetch;
+    const got: unknown[] = [];
+    await kitWatchRpc("eip155:1", { fetchImpl, blockBatch: 1, scanEndpoints: ETH_SCAN }).eachBlocks(100, 100, (blocks) => void got.push(...blocks));
+    assert.equal((got[0] as { extra?: string } | undefined)?.extra, extra, `the two bytes of "é" arrive in different reads (end told ${end} the last bytes)`);
+    assert.deepEqual(asked, Array.from({ length: end === "with" ? 2 : 3 }, () => FILL_BYTES), "a body of 64 KiB and a little is two reads, not one per network chunk");
+    assert.equal(allocated, 1, "and one buffer serves them all: each read is given the one the last handed back");
+  }
+  // The cap: one byte past it is all that is asked for, and the rest is left.
+  asked.length = 0;
+  const huge = (async (_url: string, init: RequestInit) => chainCheck(init, 1) ?? filling(new Uint8Array(1_000_000).fill(0x20), "with")) as unknown as typeof fetch;
+  await assert.rejects(kitWatchRpc("eip155:1", { fetchImpl: huge, blockBatch: 1, scanEndpoints: ETH_SCAN, maxBodyBytes: 5000 }).eachBlocks(100, 100, () => undefined), /^Error: blocks 100-100 unavailable \((?:[a-z0-9.-]+: answer over 5000 bytes(?:; )?){3}\)$/u);
+  assert.deepEqual(asked, [5001, 5001, 5001], "5,001 bytes from each of the three endpoints");
+  assert.equal(cancelled, 3, "and each body is cancelled");
+  // A cap that is not a multiple of the read: the last read asks only for what is left of it, plus one.
+  asked.length = 0;
+  const under = (async (_url: string, init: RequestInit) => chainCheck(init, 1) ?? filling(new TextEncoder().encode(answer((JSON.parse(String(init.body)) as Req[])[0]?.id ?? 0, extra)), "with")) as unknown as typeof fetch;
+  await kitWatchRpc("eip155:1", { fetchImpl: under, blockBatch: 1, scanEndpoints: ETH_SCAN, maxBodyBytes: FILL_BYTES + 500 }).eachBlocks(100, 100, () => undefined);
+  assert.deepEqual(asked, [FILL_BYTES, 501]);
 });
 
 test("cron: a run that has lasted its time budget starts no further segment: earlier ones are kept, the next run resumes, nothing is skipped (2026-12-04 review)", async () => {
@@ -1257,7 +1496,7 @@ test("cron: a run that has lasted its time budget starts no further segment: ear
   }) as unknown as typeof fetch;
   const cut = (await runKitWatch({ RATE: kv }, { fetchImpl: slow, now: T, clock: () => elapsed })) as KitWatchStats;
   const base = cut.chains["eip155:8453"] as ChainStats;
-  assert.deepEqual([base.cursor, base.gaps_total ?? 0, base.error], [609, 0, `the run's time budget (${RUN_BUDGET_MS / 1000} s) was spent before block 610`], "the segment under way is finished and kept, no hole");
+  assert.deepEqual([base.cursor, base.gaps_total ?? 0, base.error], [609, 0, `this chain's share of the run's time budget (${RUN_BUDGET_MS / 1000} s) was spent before block 610`], "the segment under way is finished and kept, no hole");
   assert.equal(cut.chains["eip155:1"]?.error, undefined, "the chain scanned before it is untouched");
   assert.equal(coverageOf(cut).complete_through["eip155:8453"], 609);
   assert.ok(RUN_BUDGET_MS < LEASE_MS);
@@ -1265,4 +1504,65 @@ test("cron: a run that has lasted its time budget starts no further segment: ear
   const resumed = (await runKitWatch({ RATE: kv }, { fetchImpl: stub, now: T + 60_000 })) as KitWatchStats;
   const base2 = resumed.chains["eip155:8453"] as ChainStats;
   assert.deepEqual([base2.cursor, base2.error, base2.gaps_total ?? 0, base2.scanned_blocks], [700, undefined, 0, 291], "resumed at 610: every block from 410 to 700 scanned once");
+});
+
+test("cron: a chain that is slow leaves the other its share of the run's time, and no block is fetched past the run's limit (2026-12-05 review)", async () => {
+  // Before this fix the run had one budget and Ethereum went first: with Ethereum's endpoints slow,
+  // Base started no segment, run after run. And the budget only kept segments from starting: the one
+  // under way (10 batches of up to 15 s, more once split) could outlast the lease.
+  const stub = chainStub({ head: 800 });
+  const at = (chain: number, block: string, ms: number, clock: { ms: number }) =>
+    (async (url: string, init: RequestInit) => {
+      if (CHAIN_OF_URL.get(url) === chain && String(init.body).includes(`"${block}"`)) clock.ms = ms;
+      return stub(url, init);
+    }) as unknown as typeof fetch;
+  const run = async (kv: ReturnType<typeof seeded>, fetchImpl: typeof fetch, clock: { ms: number }, now = T) => {
+    const stats = (await runKitWatch({ RATE: kv }, { fetchImpl, now, clock: () => clock.ms })) as KitWatchStats;
+    return { stats, eth: stats.chains["eip155:1"] as ChainStats, base: stats.chains["eip155:8453"] as ChainStats };
+  };
+  // Ethereum: cursor 99, blocks 100 to 114 in segments of 10. Base: 410 to 700 in segments of 100.
+  // Ethereum's share (half the budget) runs out during its first segment: that one is kept, the second is not started, and Base has the rest.
+  const half = { ms: 0 };
+  const shared = await run(seeded(), at(1, "0x64", RUN_BUDGET_MS / 2, half), half);
+  assert.deepEqual([shared.eth.cursor, shared.eth.error], [109, `this chain's share of the run's time budget (${RUN_BUDGET_MS / 2000} s) was spent before block 110`]);
+  assert.deepEqual([shared.base.cursor, shared.base.error, shared.base.gaps_total ?? 0], [700, undefined, 0], "Base scans every block due");
+
+  // Ethereum's first batch lasts the whole budget: its segment ends there, with the blocks of that
+  // batch scanned and kept (given up, a chain whose endpoints are slow would stay at the same block
+  // run after run), and Base still gets its share.
+  const kv = seeded();
+  const whole = { ms: 0 };
+  const starved = await run(kv, at(1, "0x64", RUN_BUDGET_MS, whole), whole);
+  assert.deepEqual([starved.eth.cursor, starved.eth.gaps_total ?? 0, starved.eth.scanned_blocks, starved.eth.error], [101, 0, 2, `blocks 102-109 not fetched: the run had lasted ${RUN_LIMIT_MS / 2000} s, this chain's limit`], "the cursor is at the last block fetched");
+  assert.equal(coverageOf(starved.stats).complete_through["eip155:1"], 101);
+  assert.deepEqual([starved.base.cursor, starved.base.error, starved.base.gaps_total ?? 0], [700, undefined, 0], "before, Base was asked for no block");
+  const next = await run(kv, stub, { ms: 0 }, T + 60_000);
+  assert.deepEqual([next.eth.cursor, next.eth.error, next.eth.gaps_total ?? 0, next.eth.scanned_blocks], [116, undefined, 0, 17], "the next run goes on from there: every block from 100 to 116 once, no hole");
+
+  // The run's limit passes while Base's second segment is fetched: no further batch is asked for, what was fetched is kept, the next run resumes there.
+  const kv2 = seeded();
+  const late = { ms: 0 };
+  const cut = await run(kv2, at(8453, "0x1fe", RUN_LIMIT_MS, late), late);
+  const reached = cut.base.cursor ?? 0;
+  assert.ok(reached >= 510 && reached < 609, `the batch that held block 510 is the last (cursor ${reached})`);
+  assert.deepEqual([cut.base.gaps_total ?? 0, cut.base.scanned_blocks, cut.base.error], [0, reached - 409, `blocks ${reached + 1}-609 not fetched: the run had lasted ${RUN_LIMIT_MS / 1000} s, this chain's limit`]);
+  assert.equal(coverageOf(cut.stats).complete_through["eip155:8453"], reached);
+  const resumed = await run(kv2, stub, { ms: 0 }, T + 60_000);
+  assert.deepEqual([resumed.base.cursor, resumed.base.error, resumed.base.gaps_total ?? 0, resumed.base.scanned_blocks], [700, undefined, 0, 291], "every block from 410 to 700 scanned once");
+
+  // Just under the limit, the last chain's segment under way is finished and kept: it has no chain after it to leave time for.
+  const near = { ms: 0 };
+  const kept = await run(seeded(), at(8453, "0x1fe", RUN_LIMIT_MS - 1, near), near);
+  assert.deepEqual([kept.base.cursor, kept.base.gaps_total ?? 0, kept.base.error], [609, 0, `this chain's share of the run's time budget (${RUN_BUDGET_MS / 1000} s) was spent before block 610`]);
+
+  // The limit already passed when a chain's turn comes (the head lookup hung): nothing is fetched, nothing is skipped.
+  const gone = { ms: 0 };
+  const hung = (async (url: string, init: RequestInit) => {
+    if (String(init.body).includes("eth_blockNumber")) gone.ms = RUN_LIMIT_MS;
+    return stub(url, init);
+  }) as unknown as typeof fetch;
+  const none = await run(seeded(), hung, gone);
+  assert.deepEqual([none.eth.cursor, none.eth.error], [99, `this chain's share of the run's time budget (${RUN_BUDGET_MS / 2000} s) was spent before block 100`]);
+  assert.deepEqual([none.base.cursor, none.base.gaps_total ?? 0, none.base.error], [409, 0, `blocks 410-509 not fetched: the run had lasted ${RUN_LIMIT_MS / 1000} s, this chain's limit`]);
+  assert.ok(RUN_BUDGET_MS < RUN_LIMIT_MS && RUN_LIMIT_MS < LEASE_MS);
 });

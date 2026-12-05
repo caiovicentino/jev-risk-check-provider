@@ -5,7 +5,8 @@
 // versions installed there, and why. The same advisory on any other path or at any other version
 // still fails, as does any other high or critical advisory, an acceptance past its review date,
 // and an audit that failed or gave a report in a format it does not read. A package flagged only through accepted or lesser findings (`via` names another
-// package) is covered by them. A package with no severity the gate knows, or flagged through nothing, fails.
+// package) is covered by them. A package with no severity the gate knows, or flagged through nothing, fails,
+// as does one whose severity and advisories disagree (a high one with only lesser advisories, a lesser one with a high advisory).
 //
 //   node scripts/audit-gate.mjs        (from the directory to audit)
 import { execFileSync } from "node:child_process";
@@ -36,35 +37,41 @@ export function failures(report, today = new Date().toISOString().slice(0, 10), 
   const vulns = report?.vulnerabilities ?? {};
   const out = [];
   for (const a of acceptances) if (today > a.review) out.push(`${a.advisory}: the acceptance is past its review date (${a.review}); review it`);
-  // A package's own advisories are all lesser or accepted at exactly the paths and versions installed.
+  // An advisory accepted at exactly the paths and versions the package is installed at.
+  const accepted = (v, via) => {
+    const id = String(via?.url ?? "").split("/").pop();
+    const a = acceptances.find((x) => x.advisory === id);
+    return a !== undefined && v.nodes.length > 0 && v.nodes.every((node) => a.nodes.includes(node) && a.versions.includes(installed(node)));
+  };
+  // A package's own advisories are all lesser or accepted.
   // One flagged through nothing is not covered: `every` holds for an empty list (2026-12-04 review).
-  const own = (v) =>
-    Array.isArray(v.via) &&
-    v.via.length > 0 &&
-    v.via.every((via) => {
-      if (typeof via === "string" || LESSER.has(via?.severity)) return true;
-      const id = String(via?.url ?? "").split("/").pop();
-      const a = acceptances.find((x) => x.advisory === id);
-      return a !== undefined && v.nodes.length > 0 && v.nodes.every((node) => a.nodes.includes(node) && a.versions.includes(installed(node)));
-    });
-  // Covered: every package it is flagged through (a cycle included) passes `own`.
+  const own = (v) => Array.isArray(v.via) && v.via.length > 0 && v.via.every((via) => typeof via === "string" || LESSER.has(via?.severity) || accepted(v, via));
+  // Covered: every package it is flagged through (a cycle included) passes `own`, and one of them
+  // holds an accepted advisory. npm rates a package at its worst advisory, so a high or critical
+  // one that leads only to itself, around a cycle or to lesser advisories is a report the gate
+  // does not read: those passed (2026-12-05 review).
   const covered = (name) => {
     const seen = new Set();
     const queue = [name];
+    let reached = false;
     while (queue.length > 0) {
       const n = queue.pop();
       if (seen.has(n)) continue;
       seen.add(n);
       const v = vulns[n];
       if (!v || !own(v)) return false;
-      for (const via of v.via) if (typeof via === "string") queue.push(via);
+      for (const via of v.via) {
+        if (typeof via === "string") queue.push(via);
+        else if (!LESSER.has(via?.severity)) reached = true;
+      }
     }
-    return true;
+    return reached;
   };
   for (const [name, v] of Object.entries(vulns)) {
     // A severity that is neither blocking nor lesser (missing, or a future npm's) fails: it passed unread (2026-12-04 review).
     const unrated = !BLOCKING.has(v.severity) && !LESSER.has(v.severity);
-    if (unrated || (BLOCKING.has(v.severity) && !covered(name))) out.push(`${name} (${v.severity}) at ${v.nodes.join(", ")}: ${v.via.map((via) => (typeof via === "string" ? via : via.url)).join(", ")}`);
+    // A lesser package is read too: one that holds a high or critical advisory was rated wrongly, and passed (2026-12-05 review).
+    if (unrated || (BLOCKING.has(v.severity) ? !covered(name) : !own(v))) out.push(`${name} (${v.severity}) at ${v.nodes.join(", ")}: ${v.via.map((via) => (typeof via === "string" ? via : via.url)).join(", ")}`);
   }
   return out;
 }

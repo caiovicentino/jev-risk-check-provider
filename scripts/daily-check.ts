@@ -172,6 +172,27 @@ export function challengeCheck(accepts: Accept[], routes: Route[]): Check {
   return { id: "blackbox.challenge", level: problems.length ? "fail" : "ok", detail: problems.length ? problems.join("; ") : `${accepts.length} options, prices and transfer methods match` };
 }
 
+export type WorkerDay = { date: string; cpu_ms: number; errors: number };
+/** A day's CPU past this many times the median of the days before it is reported. */
+const CPU_RATIO_WARN = 1.5;
+
+/**
+ * The Worker's CPU on the last whole day against the median of the days before it (pure). v0.6.31
+ * tripled the kit watch's CPU and no check said so: nothing failed, and the lag stayed 0.
+ */
+export function cpuCheck(days: readonly WorkerDay[], today: string): Check {
+  const whole = days.filter((d) => d.date < today).sort((a, b) => a.date.localeCompare(b.date));
+  const last = whole[whole.length - 1];
+  const before = whole.slice(0, -1).map((d) => d.cpu_ms).sort((a, b) => a - b);
+  if (!last || before.length < 3) return { id: "worker.cpu", level: "info", detail: `${whole.length} whole day(s) of analytics: too few to compare` };
+  const mid = Math.floor(before.length / 2);
+  const median = before.length % 2 ? (before[mid] as number) : ((before[mid - 1] as number) + (before[mid] as number)) / 2;
+  const ratio = median > 0 ? last.cpu_ms / median : Number.POSITIVE_INFINITY;
+  const seconds = (ms: number) => `${Math.round(ms / 1000)} s`;
+  const detail = `${last.date}: ${seconds(last.cpu_ms)} of CPU, ${ratio.toFixed(2)} times the median of the ${before.length} days before (${seconds(median)}); ${last.errors} failed invocation(s)`;
+  return { id: "worker.cpu", level: ratio >= CPU_RATIO_WARN || last.errors > 0 ? "warn" : "ok", detail: ratio >= CPU_RATIO_WARN ? `${detail}. Compare the hours with the deploys (Cloudflare analytics, workersInvocationsAdaptive)` : detail };
+}
+
 /** Text from others (comments, titles, errors) for a terminal and a file: control characters and every invisible one (bidi, zero-width, tags) are blanked. */
 export function clean(text: string, max = 240): string {
   const blank = text.replace(/[\u0000-\u001f\u007f-\u009f\p{Default_Ignorable_Code_Point}]/gu, " ").replace(/\s+/g, " ").trim();
@@ -589,6 +610,22 @@ async function main(): Promise<void> {
       if (undelivered.length) add("revenue.undelivered", "warn", `${undelivered.length} payment(s) settled for a client who left, so what it paid for reached nobody: ${undelivered.map(fmt).join("; ")} (a verdict reaches its payer if the same payment is resent for the same request within a day; a new credit token on /v1/credits is the owner's to make right)`);
       if (baseline) add("revenue", "info", `baseline: ${keys.length} settlements, ${outside.length} from outside payers ($${total.toFixed(4)}), ${ours} probes, ${unresolved} unresolved`);
       else add("revenue", found.length ? "info" : "ok", `${found.length} new outside payment(s)${found.length ? `: ${found.map(fmt).join("; ")}` : ""}; ${ours} probe settlement(s); ${unresolved} unresolved; outside total $${total.toFixed(4)}`);
+    });
+  }
+
+  if (!noCloudflare) {
+    await guard("worker.cpu", async () => {
+      const token = cloudflareToken();
+      if (!token) return add("worker.cpu", "warn", "no Cloudflare token (run `npx wrangler login`)");
+      const account = (await cf<{ result: Array<{ id: string }> }>(token, "/accounts")).result[0]?.id;
+      const script = /^name\s*=\s*"([^"]+)"/mu.exec(readFileSync("deploy/wrangler.toml", "utf8"))?.[1];
+      if (!account || !script) return add("worker.cpu", "warn", "no account or Worker name");
+      const q = `query($a:String!,$s:String!,$f:Time!,$t:Time!){viewer{accounts(filter:{accountTag:$a}){workersInvocationsAdaptive(limit:100,filter:{scriptName:$s,datetime_geq:$f,datetime_lt:$t}){sum{cpuTimeUs errors} dimensions{date}}}}}`;
+      const g = await cf<{ data?: { viewer?: { accounts?: Array<{ workersInvocationsAdaptive?: Array<{ sum: { cpuTimeUs: number; errors: number }; dimensions: { date: string } }> }> } } }>(token, "/graphql", { method: "POST", body: JSON.stringify({ query: q, variables: { a: account, s: script, f: new Date(now.getTime() - 8 * 86_400_000).toISOString().slice(0, 10) + "T00:00:00Z", t: now.toISOString() } }) });
+      const rows = g.data?.viewer?.accounts?.[0]?.workersInvocationsAdaptive;
+      if (!rows) return add("worker.cpu", "warn", "no analytics in Cloudflare's answer");
+      const check = cpuCheck(rows.map((r) => ({ date: r.dimensions.date, cpu_ms: r.sum.cpuTimeUs / 1000, errors: r.sum.errors })), now.toISOString().slice(0, 10));
+      add(check.id, check.level, check.detail);
     });
   }
 

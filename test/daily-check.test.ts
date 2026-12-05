@@ -2,7 +2,7 @@
 // failure, a warning or fine, from /status alone and from the unpaid 402 challenge.
 import { test } from "node:test";
 import assert from "node:assert";
-import { challengeCheck, statusChecks, type Check, type State, type Status } from "../scripts/daily-check.js";
+import { challengeCheck, cpuCheck, statusChecks, type Check, type State, type Status } from "../scripts/daily-check.js";
 
 const SOL = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp";
 const route = (network: string, margin: number | null, extra: Record<string, unknown> = {}) => ({ network, facilitator: "cdp", transfer_method: "eip3009", margin_usd: margin, margin_pct: margin === null ? null : Math.round(margin * 100000) / 10, offered: true, ...extra });
@@ -68,6 +68,26 @@ test("the 402 challenge must list exactly the offered networks, at the table's p
   assert.equal(challengeCheck([good[0] as { network: string; amount: string }], routes).level, "fail", "an offered network is missing");
   assert.equal(challengeCheck([{ network: "eip155:8453", amount: "3000" }, good[1] as { network: string; amount: string }], routes).level, "fail", "a wrong price");
   assert.equal(challengeCheck([good[0] as { network: string; amount: string }, { network: "eip155:143", amount: "1000" }], routes).level, "fail", "Permit2 not declared");
+});
+
+test("the Worker's CPU: a day at 1.5 times the median of the days before warns, as does a failed invocation (2026-12-05)", () => {
+  // Cloudflare's daily sums for the week v0.6.31 was deployed (2026-12-04 at 12:41 UTC): no check said its CPU had tripled.
+  const week = [
+    { date: "2026-11-28", cpu_ms: 446_309, errors: 0 },
+    { date: "2026-11-29", cpu_ms: 423_680, errors: 0 },
+    { date: "2026-11-30", cpu_ms: 449_456, errors: 0 },
+    { date: "2026-12-01", cpu_ms: 490_798, errors: 0 },
+    { date: "2026-12-02", cpu_ms: 435_492, errors: 0 },
+    { date: "2026-12-03", cpu_ms: 448_912, errors: 0 },
+    { date: "2026-12-04", cpu_ms: 732_237, errors: 0 },
+    { date: "2026-12-05", cpu_ms: 421_414, errors: 0 },
+  ];
+  assert.deepEqual(cpuCheck(week, "2026-12-05"), { id: "worker.cpu", level: "warn", detail: "2026-12-04: 732 s of CPU, 1.64 times the median of the 6 days before (448 s); 0 failed invocation(s). Compare the hours with the deploys (Cloudflare analytics, workersInvocationsAdaptive)" });
+  // The day before it was fine; the day under way is never the one compared, whatever order the rows come in.
+  assert.deepEqual(cpuCheck([...week].reverse(), "2026-12-04"), { id: "worker.cpu", level: "ok", detail: "2026-12-03: 449 s of CPU, 1.01 times the median of the 5 days before (446 s); 0 failed invocation(s)" });
+  assert.equal(cpuCheck(week.slice(0, 6).concat({ date: "2026-12-04", cpu_ms: 450_000, errors: 2 }), "2026-12-05").level, "warn", "a failed invocation");
+  assert.equal(cpuCheck(week.slice(0, 3), "2026-12-05").level, "info", "three days are too few to compare");
+  assert.equal(cpuCheck([], "2026-12-05").level, "info");
 });
 
 test("text from others reaches the report without control or bidi characters", async () => {

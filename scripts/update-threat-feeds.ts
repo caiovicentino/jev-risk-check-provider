@@ -152,12 +152,16 @@ async function getJson<T>(url: string): Promise<{ body: T; sha256: string }> {
   return { body: JSON.parse(text) as T, sha256: createHash("sha256").update(text).digest("hex") };
 }
 
-export async function headCommit(repo: string, token = process.env.GITHUB_TOKEN, doFetch: typeof fetch = fetch): Promise<{ sha: string; date: string }> {
+export async function headCommit(repo: string, token: string | undefined, doFetch: typeof fetch = fetch): Promise<{ sha: string; date: string }> {
   // With GITHUB_TOKEN the lookup has its own rate limit: unauthenticated ones share the address's (a CI runner got HTTP 403 on 2026-12-03).
   const lookup = (bearer: string | undefined) => doFetch(`https://api.github.com/repos/${repo}/commits/main`, { headers: { Accept: "application/vnd.github+json", ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}) } });
   let res = await lookup(token);
   // A token GitHub refuses (an expired one in a maintainer's shell) does not fail a lookup that needs none (2026-12-04 review).
-  if (res.status === 401 && token) res = await lookup(undefined);
+  if (res.status === 401 && token) {
+    console.warn(`${repo} commit lookup: GitHub refused the token (HTTP 401); asking again without one`);
+    await res.body?.cancel().catch(() => undefined);
+    res = await lookup(undefined);
+  }
   if (!res.ok) throw new Error(`${repo} commit lookup: HTTP ${res.status}`);
   const c = (await res.json()) as { sha: string; commit: { committer: { date: string } } };
   // The SHA becomes part of the list URLs.
@@ -168,7 +172,7 @@ export async function headCommit(repo: string, token = process.env.GITHUB_TOKEN,
 export { normalizeFeedDomain };
 
 async function metamask(): Promise<void> {
-  const commit = await headCommit(MM_REPO);
+  const commit = await headCommit(MM_REPO, process.env.GITHUB_TOKEN);
   const { body, sha256 } = await getJson<{ blacklist?: string[]; whitelist?: string[]; fuzzylist?: string[] }>(MM_CONFIG(commit.sha));
   const black = (body.blacklist ?? []).map(normalizeFeedDomain);
   const hosts = black.filter((h): h is string => h !== null);
@@ -202,7 +206,7 @@ async function metamask(): Promise<void> {
 }
 
 async function forta(): Promise<void> {
-  const commit = await headCommit(FORTA_REPO);
+  const commit = await headCommit(FORTA_REPO, process.env.GITHUB_TOKEN);
   const res = await fetch(FORTA_PHISHING(commit.sha));
   if (!res.ok) throw new Error(`forta phishing_scams.csv: HTTP ${res.status}`);
   const rows = (await res.text()).trim().split("\n").slice(1).map((l) => l.split(","));
@@ -241,7 +245,7 @@ async function forta(): Promise<void> {
 }
 
 async function scamsniffer(upload: boolean): Promise<void> {
-  const commit = await headCommit(SS_REPO);
+  const commit = await headCommit(SS_REPO, process.env.GITHUB_TOKEN);
   const [domains, addresses] = await Promise.all([getJson<string[]>(SS_LIST(commit.sha, "domains.json")), getJson<string[]>(SS_LIST(commit.sha, "address.json"))]);
   const hosts = domains.body.map(normalizeFeedDomain).filter((h): h is string => h !== null);
   const listed = addresses.body.map((a) => String(a).trim()).filter((a) => /^0x[0-9a-fA-F]{40}$/.test(a)).map((a) => a.toLowerCase());
