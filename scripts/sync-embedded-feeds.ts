@@ -15,6 +15,7 @@ import { writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { FEEDS_PUBLIC_KEY, saneDate, verifyManifest } from "../deploy/fresh-feeds.js";
 import { OFAC_SDN_META } from "../src/data/ofac-sdn.js";
+import { bearerToken } from "./bearer.js";
 import { OFAC_MODULE, renderOfacModule, type OfacMeta, type OfacRow } from "./update-ofac.js";
 
 const REPO = "caiovicentino/jev-risk-check-provider";
@@ -54,7 +55,7 @@ export async function verifyPublishedOfac(manifest: Uint8Array, signature: strin
 }
 
 async function fetchFeed(name: string): Promise<Uint8Array> {
-  const token = process.env.GH_TOKEN ?? process.env.GITHUB_TOKEN;
+  const token = bearerToken(process.env.GH_TOKEN ?? process.env.GITHUB_TOKEN, "sync-embedded-feeds: the GitHub token");
   const res = await fetch(`https://api.github.com/repos/${REPO}/contents/${name}?ref=feeds`, {
     headers: { Accept: "application/vnd.github.raw", "User-Agent": "x402check-sync-embedded-feeds", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
     signal: AbortSignal.timeout(30_000),

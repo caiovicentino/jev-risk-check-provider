@@ -21,6 +21,7 @@ import { neverFlag } from "../src/never-flag.js";
 import { buildHashBlob, normalizeFeedDomain } from "../src/threat-intel.js";
 import { SCAMSNIFFER_KEYS as KV_KEYS } from "../deploy/scamsniffer-refresh.js";
 import { codeFacts } from "../src/code-fingerprint.js";
+import { bearerToken } from "./bearer.js";
 import { fetchCodes } from "./code-fetch.js";
 import { creationOf, pool } from "./kit-catalog.js";
 
@@ -155,9 +156,11 @@ async function getJson<T>(url: string): Promise<{ body: T; sha256: string }> {
 export async function headCommit(repo: string, token: string | undefined, doFetch: typeof fetch = fetch): Promise<{ sha: string; date: string }> {
   // With GITHUB_TOKEN the lookup has its own rate limit: unauthenticated ones share the address's (a CI runner got HTTP 403 on 2026-12-03).
   const lookup = (bearer: string | undefined) => doFetch(`https://api.github.com/repos/${repo}/commits/main`, { headers: { Accept: "application/vnd.github+json", ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}) } });
-  let res = await lookup(token);
+  // A token that cannot be a header value is not sent: fetch's error would print it (2026-12-06 review).
+  const usable = bearerToken(token, `${repo} commit lookup: the GitHub token`);
+  let res = await lookup(usable);
   // A token GitHub refuses (an expired one in a maintainer's shell) does not fail a lookup that needs none (2026-12-04 review).
-  if (res.status === 401 && token) {
+  if (res.status === 401 && usable) {
     console.warn(`${repo} commit lookup: GitHub refused the token (HTTP 401); asking again without one`);
     await res.body?.cancel().catch(() => undefined);
     res = await lookup(undefined);

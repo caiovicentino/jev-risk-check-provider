@@ -25,6 +25,7 @@ import { createHash } from "node:crypto";
 import { EVAL_EVIDENCE_DIR } from "./harness.js";
 import { numberFlag } from "./flags.js";
 import { buildPayFetch, settlementReceipt } from "./paid-fetch.js";
+import { bearerToken } from "../scripts/bearer.js";
 
 const BASE = process.env.X402CHECK_BASE ?? "https://x402check.xyz";
 const BODY = JSON.stringify({ wallet: "0x1111111111111111111111111111111111111111", chain: "base" });
@@ -35,7 +36,8 @@ const RESEND_AFTER_MS = 15_000;
 async function credits(deployed: { version?: string; commit?: string }): Promise<void> {
   // The token is a bearer secret with a balance: it goes to production only, never to another X402CHECK_BASE.
   if (new URL(BASE).origin !== "https://x402check.xyz") throw new Error("--credits sends the probe credits' token: run it against https://x402check.xyz only");
-  const token = readFileSync(`${homedir()}/.config/paysol/x402check-credit-token`, "utf8").trim();
+  const token = bearerToken(readFileSync(`${homedir()}/.config/paysol/x402check-credit-token`, "utf8"), "the credit token file", () => undefined);
+  if (!token) throw new Error("the credit token file does not hold one token");
   const balance = async () => ((await (await fetch(`${BASE}/v1/credits`, { headers: { Authorization: `Bearer ${token}` }, redirect: "manual" })).json()) as { balance_usd?: string }).balance_usd ?? null;
   const before = await balance();
   if (!before || Number(before.replace("$", "")) < 0.001) throw new Error(`the probe credits cannot pay for a check (balance ${before ?? "unknown"})`);

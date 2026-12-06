@@ -24,6 +24,7 @@ import { fileURLToPath } from "node:url";
 import { NETWORK_PRICES } from "../deploy/pricing.js";
 import { RPC_ENDPOINTS } from "../src/rpc.js";
 import { SOLANA_MAINNET } from "../src/chains.js";
+import { bearerToken } from "./bearer.js";
 
 const PRODUCTION = "https://x402check.xyz";
 const BASE = process.env.X402CHECK_BASE ?? PRODUCTION;
@@ -264,7 +265,7 @@ function cloudflareToken(): string | null {
     }
     cfg = read();
   }
-  return cfg?.token ?? null;
+  return bearerToken(cfg?.token, "wrangler's OAuth token") ?? null;
 }
 async function cf<T>(token: string, path: string, init: RequestInit = {}): Promise<T> {
   const res = await fetch(`https://api.cloudflare.com/client/v4${path}`, { ...init, headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", ...(init.headers ?? {}) }, signal: AbortSignal.timeout(30_000) });
@@ -542,8 +543,12 @@ async function main(): Promise<void> {
     // The token is a bearer secret: it goes to production only, never to another X402CHECK_BASE.
     if (existsSync(tokenFile) && new URL(BASE).origin !== PRODUCTION) credits = "not read (X402CHECK_BASE is not production)";
     else if (existsSync(tokenFile)) {
-      const r = await http(`${PRODUCTION}/v1/credits`, { headers: { Authorization: `Bearer ${readFileSync(tokenFile, "utf8").trim()}` } });
-      credits = parse<{ balance_usd?: string }>(r.text)?.balance_usd ?? `HTTP ${r.status}`;
+      const token = bearerToken(readFileSync(tokenFile, "utf8"), "the credit token file", () => undefined);
+      if (!token) credits = "not read (the token file does not hold one token)";
+      else {
+        const r = await http(`${PRODUCTION}/v1/credits`, { headers: { Authorization: `Bearer ${token}` } });
+        credits = parse<{ balance_usd?: string }>(r.text)?.balance_usd ?? `HTTP ${r.status}`;
+      }
     }
     add("probe_budget", "info", `probe payer ${Number.isFinite(usdc) ? `$${usdc.toFixed(4)}` : "?"} USDC on Base, credits ${credits} (the paid suite takes ~$0.10)`);
   });
