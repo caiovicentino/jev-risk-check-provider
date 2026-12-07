@@ -55,7 +55,7 @@ export async function verifyPublishedOfac(manifest: Uint8Array, signature: strin
 }
 
 async function fetchFeed(name: string): Promise<Uint8Array> {
-  const token = bearerToken(process.env.GH_TOKEN ?? process.env.GITHUB_TOKEN, "sync-embedded-feeds: the GitHub token");
+  const token = bearerToken(process.env.GH_TOKEN, "sync-embedded-feeds: GH_TOKEN") ?? bearerToken(process.env.GITHUB_TOKEN, "sync-embedded-feeds: GITHUB_TOKEN");
   const res = await fetch(`https://api.github.com/repos/${REPO}/contents/${name}?ref=feeds`, {
     headers: { Accept: "application/vnd.github.raw", "User-Agent": "x402check-sync-embedded-feeds", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
     signal: AbortSignal.timeout(30_000),

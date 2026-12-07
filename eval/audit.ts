@@ -6,12 +6,11 @@ import { buildProductionLikeProvider, EVAL_EVIDENCE_DIR } from "./harness.js";
 import { generateCorpus } from "./scale-cases.js";
 import { generateRedTeamCorpus, type RedTeamCase } from "./redteam-cases.js";
 import type { RiskCheckRequest } from "../src/types.js";
+import { gatewayKey, typesafeKey } from "./model-keys.js";
 
 const args = process.argv.slice(2);
 const SAMPLE = args.includes("--quick") ? 60 : 200;
 
-const typesafeKey = process.env.TYPESAFE_API_KEY;
-const gatewayKey = process.env.AI_GATEWAY_API_KEY;
 if (!typesafeKey && !gatewayKey) {
   console.error("eval:audit requires TYPESAFE_API_KEY or AI_GATEWAY_API_KEY");
   process.exit(1);

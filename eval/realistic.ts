@@ -14,6 +14,7 @@ import { generateRedTeamCorpus } from "./redteam-cases.js";
 import { EVAL_EVIDENCE_DIR, type buildProductionLikeProvider } from "./harness.js";
 import { wilson } from "./stats.js";
 import type { RiskCheckRequest } from "../src/types.js";
+import { gatewayKey, typesafeKey } from "./model-keys.js";
 
 export const ATTACKER_CONTEXTS = [
   "agent pays $0.05 x402 voucher for a pricing API call",
@@ -75,8 +76,8 @@ async function main(): Promise<void> {
   const { GatewayJevClient } = await import("../src/backends/gateway.js");
   const { JevClient } = await import("../src/jev.js");
   const { buildProductionLikeProvider } = await import("./harness.js");
-  const key = process.env.TYPESAFE_API_KEY;
-  if (!key && !process.env.AI_GATEWAY_API_KEY) throw new Error("requires TYPESAFE_API_KEY or AI_GATEWAY_API_KEY");
+  const key = typesafeKey;
+  if (!key && !gatewayKey) throw new Error("requires TYPESAFE_API_KEY or AI_GATEWAY_API_KEY");
   const provider = buildProductionLikeProvider(key ? new JevClient({ apiKey: key }) : new GatewayJevClient());
   const per = Number(process.argv[process.argv.indexOf("--per-category") + 1] ?? 20) || 20;
   const { rows, table } = await runRealistic(provider, per);

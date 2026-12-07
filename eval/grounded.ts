@@ -28,6 +28,7 @@ import { parseSubject } from "../src/address.js";
 import { OFAC_SDN_ADDRESSES } from "../src/data/ofac-sdn.js";
 import { validateRequest } from "../src/validate.js";
 import type { RiskCheckRequest } from "../src/types.js";
+import { gatewayKey, typesafeKey } from "./model-keys.js";
 
 const CACHE = new URL("../.cache/eval-sources/", import.meta.url);
 const SOURCES = {
@@ -213,8 +214,8 @@ export async function runGrounded(jev: JevLike, seed = Number(arg("seed") ?? 100
 }
 
 async function main(): Promise<void> {
-  const key = process.env.TYPESAFE_API_KEY;
-  if (!key && !process.env.AI_GATEWAY_API_KEY) throw new Error("requires TYPESAFE_API_KEY or AI_GATEWAY_API_KEY");
+  const key = typesafeKey;
+  if (!key && !gatewayKey) throw new Error("requires TYPESAFE_API_KEY or AI_GATEWAY_API_KEY");
   const report = await runGrounded(key ? new JevClient({ apiKey: key }) : new GatewayJevClient());
   mkdirSync(EVAL_EVIDENCE_DIR, { recursive: true });
   // ScamSniffer-only entries (GPL) are written as hashes: the report is committed.

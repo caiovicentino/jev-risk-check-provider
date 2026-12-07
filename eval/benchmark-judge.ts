@@ -7,6 +7,7 @@ import { generateRedTeamCorpus, type RedTeamCase } from "./redteam-cases.js";
 import { generateCorpus } from "./scale-cases.js";
 import { leetNormalize, SUSPICIOUS_TLDS } from "../src/domain-analysis.js";
 import type { RiskCheckRequest } from "../src/types.js";
+import { gatewayKey, typesafeKey } from "./model-keys.js";
 
 const AI_GATEWAY_JUDGE_MODEL = process.env.JUDGE_MODEL ?? "openai/gpt-4.1-mini";
 const SAMPLE_PER_SIDE = Number(process.env.BENCH_SAMPLE ?? 150);
@@ -14,8 +15,6 @@ const CONCURRENCY = 5;
 const JUDGE_IN_USD_PER_MTOK = 0.4;
 const JUDGE_OUT_USD_PER_MTOK = 1.6;
 
-const typesafeKey = process.env.TYPESAFE_API_KEY;
-const gatewayKey = process.env.AI_GATEWAY_API_KEY;
 if (!typesafeKey && !gatewayKey) {
   console.error("benchmark requires TYPESAFE_API_KEY or AI_GATEWAY_API_KEY");
   process.exit(1);

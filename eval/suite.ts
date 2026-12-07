@@ -15,6 +15,7 @@ import { evaluateGate } from "./gate.js";
 import { runRealistic } from "./realistic.js";
 import { runGrounded } from "./grounded.js";
 import { wilson } from "./stats.js";
+import { gatewayKey, typesafeKey } from "./model-keys.js";
 
 const args = process.argv.slice(2);
 const has = (f: string): boolean => args.includes(f);
@@ -23,8 +24,6 @@ const REDTEAM_COUNT = has("--quick") ? 300 : 1500;
 const SKIP_BENCH = has("--no-benchmark");
 const SKIP_GROUNDED = has("--no-grounded");
 
-const typesafeKey = process.env.TYPESAFE_API_KEY;
-const gatewayKey = process.env.AI_GATEWAY_API_KEY;
 if (!typesafeKey && !gatewayKey) {
   console.error("eval:suite requires TYPESAFE_API_KEY or AI_GATEWAY_API_KEY");
   process.exit(1);

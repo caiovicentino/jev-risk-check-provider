@@ -18,6 +18,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { EVAL_EVIDENCE_DIR } from "./harness.js";
+import { bearerToken } from "../scripts/bearer.js";
 
 const BASE = process.env.X402CHECK_BASE ?? "https://x402check.xyz";
 const BIN = fileURLToPath(new URL("../packages/mcp/dist/index.js", import.meta.url));
@@ -26,8 +27,14 @@ type RpcMessage = { id?: number; result?: Record<string, unknown>; error?: { mes
 
 async function main(): Promise<void> {
   if (!existsSync(BIN)) throw new Error("build the MCP server first: npm --prefix packages/mcp run build");
-  const payerKey = readFileSync(`${homedir()}/.config/paysol/payer-evm.key`, "utf8").trim();
-  const creditToken = readFileSync(`${homedir()}/.config/paysol/x402check-credit-token`, "utf8").trim();
+  // Both go to the child's environment: Node names the whole value in its error when one holds a NUL (2026-12-07 review).
+  const secret = (file: string): string => {
+    const value = bearerToken(readFileSync(`${homedir()}/.config/paysol/${file}`, "utf8"), file, () => undefined);
+    if (!value) throw new Error(`~/.config/paysol/${file} does not hold one token`);
+    return value;
+  };
+  const payerKey = secret("payer-evm.key");
+  const creditToken = secret("x402check-credit-token");
   const child = spawn(process.execPath, [BIN], {
     env: { ...process.env, X402CHECK_BASE_URL: BASE, X402CHECK_PAYER_KEY: payerKey, X402CHECK_CREDIT_TOKEN: creditToken, X402CHECK_MAX_PAYMENT_USD: "0.01", X402CHECK_BUDGET_USD: "0.01", X402CHECK_TIMEOUT_MS: "60000" },
     stdio: ["pipe", "pipe", "pipe"],

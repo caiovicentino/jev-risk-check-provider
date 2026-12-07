@@ -245,8 +245,9 @@ async function rpc(urls: readonly string[], method: string, params: unknown[]): 
   return null;
 }
 
-/** Cloudflare: wrangler's OAuth token (refreshed by `wrangler whoami` when it is about to lapse). */
-function cloudflareToken(): string | null {
+const NO_CLOUDFLARE_TOKEN = "no Cloudflare token (run `npx wrangler login`)";
+/** Cloudflare: wrangler's OAuth token (refreshed by `wrangler whoami` when it is about to lapse), or why there is none for the report. */
+function cloudflareToken(): { token?: string; problem: string } {
   const paths = [`${homedir()}/Library/Preferences/.wrangler/config/default.toml`, `${homedir()}/.config/.wrangler/config/default.toml`, `${homedir()}/.wrangler/config/default.toml`];
   const read = () => {
     const file = paths.find((p) => existsSync(p));
@@ -261,11 +262,13 @@ function cloudflareToken(): string | null {
     try {
       run("npx", ["wrangler", "whoami"], 60_000);
     } catch {
-      return null;
+      return { problem: NO_CLOUDFLARE_TOKEN };
     }
     cfg = read();
   }
-  return bearerToken(cfg?.token, "wrangler's OAuth token") ?? null;
+  if (!cfg?.token) return { problem: NO_CLOUDFLARE_TOKEN };
+  const token = bearerToken(cfg.token, "wrangler's OAuth token", () => undefined);
+  return token ? { token, problem: "" } : { problem: "wrangler's OAuth token is not one token (run `npx wrangler login`)" };
 }
 async function cf<T>(token: string, path: string, init: RequestInit = {}): Promise<T> {
   const res = await fetch(`https://api.cloudflare.com/client/v4${path}`, { ...init, headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", ...(init.headers ?? {}) }, signal: AbortSignal.timeout(30_000) });
@@ -539,23 +542,26 @@ async function main(): Promise<void> {
     const raw = (await rpc(RPC_ENDPOINTS["eip155:8453"] ?? [], "eth_call", [{ to: USDC_BASE, data }, "latest"])) as string | null;
     const usdc = raw ? Number(BigInt(raw)) / 1e6 : NaN;
     let credits = "?";
+    let unreadable = false;
     const tokenFile = `${homedir()}/.config/paysol/x402check-credit-token`;
     // The token is a bearer secret: it goes to production only, never to another X402CHECK_BASE.
     if (existsSync(tokenFile) && new URL(BASE).origin !== PRODUCTION) credits = "not read (X402CHECK_BASE is not production)";
     else if (existsSync(tokenFile)) {
       const token = bearerToken(readFileSync(tokenFile, "utf8"), "the credit token file", () => undefined);
-      if (!token) credits = "not read (the token file does not hold one token)";
-      else {
+      if (!token) {
+        unreadable = true;
+        credits = "not read (the token file does not hold one token)";
+      } else {
         const r = await http(`${PRODUCTION}/v1/credits`, { headers: { Authorization: `Bearer ${token}` } });
         credits = parse<{ balance_usd?: string }>(r.text)?.balance_usd ?? `HTTP ${r.status}`;
       }
     }
-    add("probe_budget", "info", `probe payer ${Number.isFinite(usdc) ? `$${usdc.toFixed(4)}` : "?"} USDC on Base, credits ${credits} (the paid suite takes ~$0.10)`);
+    add("probe_budget", unreadable ? "warn" : "info", `probe payer ${Number.isFinite(usdc) ? `$${usdc.toFixed(4)}` : "?"} USDC on Base, credits ${credits} (the paid suite takes ~$0.10)`);
   });
   if (!noCloudflare) {
     await guard("revenue", async () => {
-      const token = cloudflareToken();
-      if (!token) return add("revenue", "warn", "no Cloudflare token (run `npx wrangler login`)");
+      const { token, problem } = cloudflareToken();
+      if (!token) return add("revenue", "warn", problem);
       const account = (await cf<{ result: Array<{ id: string }> }>(token, "/accounts")).result[0]?.id;
       const ns = /binding\s*=\s*"RATE"\s*\n\s*id\s*=\s*"([0-9a-f]+)"/.exec(readFileSync("deploy/wrangler.toml", "utf8"))?.[1];
       if (!account || !ns) return add("revenue", "warn", "no account or KV namespace");
@@ -620,8 +626,8 @@ async function main(): Promise<void> {
 
   if (!noCloudflare) {
     await guard("worker.cpu", async () => {
-      const token = cloudflareToken();
-      if (!token) return add("worker.cpu", "warn", "no Cloudflare token (run `npx wrangler login`)");
+      const { token, problem } = cloudflareToken();
+      if (!token) return add("worker.cpu", "warn", problem);
       const account = (await cf<{ result: Array<{ id: string }> }>(token, "/accounts")).result[0]?.id;
       const script = /^name\s*=\s*"([^"]+)"/mu.exec(readFileSync("deploy/wrangler.toml", "utf8"))?.[1];
       if (!account || !script) return add("worker.cpu", "warn", "no account or Worker name");

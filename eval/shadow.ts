@@ -2,9 +2,8 @@ import { appendEntries, buildProductionLikeProvider, runCases, withLabelDerivedS
 import { JevClient } from "../src/jev.js";
 import { GatewayJevClient } from "../src/backends/gateway.js";
 import { CASES } from "./cases.js";
+import { gatewayKey, typesafeKey } from "./model-keys.js";
 
-const typesafeKey = process.env.TYPESAFE_API_KEY;
-const gatewayKey = process.env.AI_GATEWAY_API_KEY;
 const baseUrl = process.env.TYPESAFE_BASE_URL;
 
 if (!typesafeKey && !gatewayKey) {

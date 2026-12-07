@@ -1,6 +1,7 @@
 import { GatewayJevClient } from "../src/backends/gateway.js";
 import { buildQuestions, buildState } from "../src/jev.js";
 import { CASES } from "./cases.js";
+import "./model-keys.js";
 
 const client = new GatewayJevClient();
 const ids = process.argv.slice(2);

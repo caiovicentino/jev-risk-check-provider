@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
-import { bearerToken } from "../scripts/bearer.js";
+import { bearerToken, envToken } from "../scripts/bearer.js";
 import { headCommit } from "../scripts/update-threat-feeds.js";
 
 const SHA = "0123456789abcdef0123456789abcdef01234567";
@@ -49,17 +49,70 @@ test("commit lookup: a token with a line break inside it is not sent, and never 
   }
 });
 
-test("bearer token: every script that writes an Authorization header from the environment or a file checks the token first", () => {
+test("environment token: a usable one stays, trimmed; one that cannot be sent leaves the environment, for a library or a child that reads it", () => {
+  const name = "X402CHECK_TEST_BEARER_TOKEN";
+  // The environment cannot hold a NUL: the value ends there.
+  const inEnvironment = BROKEN.filter((b) => !b.includes("\u0000"));
+  const said: string[] = [];
+  const warn = (line: string) => void said.push(line);
+  try {
+    process.env[name] = " t0ken\n";
+    assert.equal(envToken(name, warn), "t0ken");
+    assert.equal(process.env[name], "t0ken");
+    for (const broken of inEnvironment) {
+      process.env[name] = broken;
+      assert.equal(envToken(name, warn), undefined, JSON.stringify(broken));
+      assert.equal(process.env[name], undefined, JSON.stringify(broken));
+    }
+    assert.equal(envToken(name, warn), undefined, "not set");
+  } finally {
+    delete process.env[name];
+  }
+  assert.equal(said.length, inEnvironment.length);
+  for (const line of said) {
+    assert.match(line, /^X402CHECK_TEST_BEARER_TOKEN is not one token/u);
+    assert.doesNotMatch(line, /s3cr/u);
+  }
+});
+
+/** Every script file under scripts/, eval/ and demo/, with its source. */
+function scriptSources(): Array<{ file: string; source: string }> {
+  const out: Array<{ file: string; source: string }> = [];
+  const walk = (dir: string): void => {
+    for (const entry of readdirSync(new URL(`../${dir}/`, import.meta.url), { withFileTypes: true })) {
+      const file = `${dir}/${entry.name}`;
+      if (entry.isDirectory()) walk(file);
+      else if (/\.(ts|mts|cts|js|mjs|cjs)$/u.test(entry.name)) out.push({ file, source: readFileSync(new URL(`../${file}`, import.meta.url), "utf8") });
+    }
+  };
+  for (const dir of ["scripts", "eval", "demo"]) walk(dir);
+  return out;
+}
+
+test("bearer token: every script that writes a secret into a header checks it first, and each such header is counted", () => {
   // eval/security-v5.ts accepts only the credit token's exact shape, which is stricter.
   const shaped = /const probeToken = \/\^x402c_\[A-Za-z0-9_-\]\{43\}\$\/\.test\(existing\) \? existing : "";/u;
-  const holders: string[] = [];
-  for (const dir of ["scripts", "eval"]) {
-    for (const name of readdirSync(new URL(`../${dir}/`, import.meta.url)).filter((n) => n.endsWith(".ts"))) {
-      const source = readFileSync(new URL(`../${dir}/${name}`, import.meta.url), "utf8");
-      if (!source.includes("Authorization: `Bearer ${")) continue;
-      holders.push(`${dir}/${name}`);
-      assert.ok(name === "security-v5.ts" ? shaped.test(source) : source.includes("bearerToken("), `${dir}/${name}`);
-    }
+  // A header built from a variable: `Bearer ${...}`, "Bearer " + ..., an API key header, a cookie.
+  const header = /Bearer\s*(?:\$\{|["'`]\s*\+)|x-api-key|["'`]cookie["'`]|\bcookie\s*:/giu;
+  const holders: Record<string, number> = {};
+  for (const { file, source } of scriptSources()) {
+    const count = source.match(header)?.length ?? 0;
+    if (count === 0) continue;
+    holders[file] = count;
+    assert.ok(file === "eval/security-v5.ts" ? shaped.test(source) : source.includes("bearerToken("), file);
   }
-  assert.deepEqual(holders.sort(), ["eval/disconnect.ts", "eval/security-v5.ts", "scripts/daily-check.ts", "scripts/sync-embedded-feeds.ts", "scripts/update-threat-feeds.ts"]);
+  // A new header in one of these files, or a new file, changes this table: check where its token comes from, then count it here.
+  assert.deepEqual(holders, { "eval/disconnect.ts": 2, "eval/security-v5.ts": 3, "scripts/daily-check.ts": 3, "scripts/sync-embedded-feeds.ts": 1, "scripts/update-threat-feeds.ts": 1 });
+});
+
+test("model keys: every script that calls the model reads its keys through eval/model-keys.ts", () => {
+  for (const { file, source } of scriptSources()) {
+    if (file === "eval/model-keys.ts") {
+      assert.match(source, /envToken\("TYPESAFE_API_KEY"\)/u);
+      assert.match(source, /envToken\("AI_GATEWAY_API_KEY"\)/u);
+      continue;
+    }
+    assert.doesNotMatch(source, /process\.env\.(?:TYPESAFE_API_KEY|AI_GATEWAY_API_KEY)|process\.env\[["'`](?:TYPESAFE_API_KEY|AI_GATEWAY_API_KEY)/u, `${file} reads a model key on its own`);
+    if (/new (?:Gateway)?JevClient\(|from "ai"|import\("ai"\)/u.test(source)) assert.match(source, /model-keys\.js"/u, `${file} calls the model without eval/model-keys.ts`);
+  }
 });

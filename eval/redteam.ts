@@ -3,6 +3,7 @@ import { GatewayJevClient } from "../src/backends/gateway.js";
 import { JevClient } from "../src/jev.js";
 import { buildProductionLikeProvider, EVAL_EVIDENCE_DIR } from "./harness.js";
 import { generateRedTeamCorpus, type RedTeamCase } from "./redteam-cases.js";
+import { gatewayKey, typesafeKey } from "./model-keys.js";
 
 const args = process.argv.slice(2);
 function argValue(flag: string, fallback: number): number {
@@ -13,8 +14,6 @@ const COUNT = argValue("--count", 1500);
 const CONCURRENCY = argValue("--concurrency", 12);
 const SEED = argValue("--seed", 73120260927);
 
-const typesafeKey = process.env.TYPESAFE_API_KEY;
-const gatewayKey = process.env.AI_GATEWAY_API_KEY;
 if (!typesafeKey && !gatewayKey) {
   console.error("redteam requires TYPESAFE_API_KEY or AI_GATEWAY_API_KEY");
   process.exit(1);

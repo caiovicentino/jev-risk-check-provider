@@ -137,7 +137,7 @@ async function main(): Promise<void> {
   const report = {
     timestamp: new Date().toISOString(),
     base: BASE,
-    solana_rpc: RPC,
+    solana_rpc: new URL(RPC).origin,
     note: "nothing was sent to the network; the x402 payment was built and signed through the guard, then discarded",
     rows,
     agreement: `${rows.filter((r) => r.action === r.expected.split(" ")[0]).length}/${rows.length}`,

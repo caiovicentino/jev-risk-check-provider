@@ -9,6 +9,18 @@ export function bearerToken(value: string | null | undefined, name: string, warn
   const token = value?.trim();
   if (!token) return undefined;
   if (/^[\x21-\x7e]+$/.test(token)) return token;
-  warn(`${name} is not one token (a space, a line break or a character outside ASCII inside it): not sent`);
+  warn(`${name} is not one token (it holds something that is not printable ASCII): not sent`);
   return undefined;
+}
+
+/**
+ * A token of the environment, checked. One that cannot be sent is removed from the environment too, and a usable one is left
+ * there trimmed: a library that reads the variable on its own (the AI SDK reads AI_GATEWAY_API_KEY) and a child process that
+ * inherits it get what the script got (2026-12-07 review).
+ */
+export function envToken(name: string, warn: (line: string) => void = console.warn): string | undefined {
+  const token = bearerToken(process.env[name], name, warn);
+  if (token) process.env[name] = token;
+  else delete process.env[name];
+  return token;
 }

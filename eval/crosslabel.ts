@@ -4,6 +4,7 @@ import { CASES } from "./cases.js";
 import { generateCorpus } from "./scale-cases.js";
 import { generateRedTeamCorpus, type RedTeamCase } from "./redteam-cases.js";
 import type { RiskCheckRequest } from "../src/types.js";
+import "./model-keys.js";
 
 const MODEL = "openai/gpt-4.1-mini";
 const REDTEAM_SAMPLE = Number(process.env.CROSSLABEL_REDTEAM ?? 500);

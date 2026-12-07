@@ -15,7 +15,7 @@
 import { createHash } from "node:crypto";
 import { NETWORK_PRICES, SIMULATION_PRICE } from "../deploy/pricing.js";
 import { CREDIT_CHECK_PRICE } from "../deploy/credits.js";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { EVAL_EVIDENCE_DIR } from "./harness.js";
 import { buildPayFetch, settlementReceipt, type PayFetch, type SettlementReceipt } from "./paid-fetch.js";
@@ -125,6 +125,8 @@ async function main(): Promise<void> {
   const before = probeToken ? usd((await call("GET", "/v1/credits", undefined, { headers: { Authorization: `Bearer ${probeToken}` } })).json?.balance_usd) : 0;
   const bought = await call("POST", "/v1/credits", { amount_usd: 0.1 }, { paid: true, ...(probeToken ? { headers: { Authorization: `Bearer ${probeToken}` } } : {}) });
   const minted = typeof bought.json?.token === "string" ? bought.json.token : "";
+  // A file that holds something else is kept beside the new one: its token may still have a balance (2026-12-07 review).
+  if (minted && !probeToken && existing) renameSync(tokenFile, `${tokenFile}.unread-${Date.now()}`);
   if (minted && !probeToken) writeFileSync(tokenFile, `${minted}\n`, { mode: 0o600 });
   const token = probeToken || minted;
   const hashed = token ? `sha256:${createHash("sha256").update(token).digest("hex").slice(0, 12)}` : "none";

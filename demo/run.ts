@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { genPayerKey } from "./voucher.js";
 import type { AgentKey, AgentScenario } from "./agent.js";
+import { gatewayKey, typesafeKey } from "../eval/model-keys.js";
 
 // DEMO_PORT_BASE moves the three demo services (provider, facilitator, resource server)
 // off the default 8800-8802 when those ports are taken by something else. (8787-8789 belong
@@ -38,7 +39,7 @@ async function main(): Promise<void> {
     return p;
   };
 
-  if (!process.env.AI_GATEWAY_API_KEY && !process.env.TYPESAFE_API_KEY) {
+  if (!gatewayKey && !typesafeKey) {
     console.error("run-demo requires AI_GATEWAY_API_KEY or TYPESAFE_API_KEY");
     process.exit(1);
   }

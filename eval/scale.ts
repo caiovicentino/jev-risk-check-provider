@@ -4,6 +4,7 @@ import { JevClient } from "../src/jev.js";
 import { buildProductionLikeProvider, EVAL_EVIDENCE_DIR } from "./harness.js";
 import { generateCorpus, sampleForStability } from "./scale-cases.js";
 import type { ShadowCase } from "./cases.js";
+import { gatewayKey, typesafeKey } from "./model-keys.js";
 
 const args = process.argv.slice(2);
 function argValue(flag: string, fallback: number): number {
@@ -16,8 +17,6 @@ const STABILITY_COUNT = argValue("--stability", 24);
 const STABILITY_REPEATS = argValue("--stability-repeats", 5);
 const SEED = argValue("--seed", 20260927);
 
-const typesafeKey = process.env.TYPESAFE_API_KEY;
-const gatewayKey = process.env.AI_GATEWAY_API_KEY;
 if (!typesafeKey && !gatewayKey) {
   console.error("eval:scale requires TYPESAFE_API_KEY or AI_GATEWAY_API_KEY");
   process.exit(1);
