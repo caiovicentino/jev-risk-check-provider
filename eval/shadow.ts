@@ -1,8 +1,8 @@
+import { gatewayKey, typesafeKey } from "./model-keys.js";
 import { appendEntries, buildProductionLikeProvider, runCases, withLabelDerivedScreening, LIVE_LOG } from "./harness.js";
 import { JevClient } from "../src/jev.js";
 import { GatewayJevClient } from "../src/backends/gateway.js";
 import { CASES } from "./cases.js";
-import { gatewayKey, typesafeKey } from "./model-keys.js";
 
 const baseUrl = process.env.TYPESAFE_BASE_URL;
 

@@ -1,3 +1,4 @@
+import { gatewayKey, typesafeKey } from "./model-keys.js";
 import { generateText } from "ai";
 import { writeFileSync } from "node:fs";
 import { GatewayJevClient } from "../src/backends/gateway.js";
@@ -7,7 +8,6 @@ import { generateRedTeamCorpus, type RedTeamCase } from "./redteam-cases.js";
 import { generateCorpus } from "./scale-cases.js";
 import { leetNormalize, SUSPICIOUS_TLDS } from "../src/domain-analysis.js";
 import type { RiskCheckRequest } from "../src/types.js";
-import { gatewayKey, typesafeKey } from "./model-keys.js";
 
 const AI_GATEWAY_JUDGE_MODEL = process.env.JUDGE_MODEL ?? "openai/gpt-4.1-mini";
 const SAMPLE_PER_SIDE = Number(process.env.BENCH_SAMPLE ?? 150);

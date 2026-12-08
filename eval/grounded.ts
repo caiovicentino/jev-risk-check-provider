@@ -12,6 +12,7 @@
 //      the loop), and a deterministic scan of the Tranco top-N (no model calls)
 //
 //   npx tsx eval/grounded.ts [--tranco path/to/top-domains.txt] [--tranco-n 20000]
+import { gatewayKey, typesafeKey } from "./model-keys.js";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { EVAL_EVIDENCE_DIR } from "./harness.js";
 import { redactScamSniffer, scamSnifferOnly } from "./redact.js";
@@ -28,7 +29,6 @@ import { parseSubject } from "../src/address.js";
 import { OFAC_SDN_ADDRESSES } from "../src/data/ofac-sdn.js";
 import { validateRequest } from "../src/validate.js";
 import type { RiskCheckRequest } from "../src/types.js";
-import { gatewayKey, typesafeKey } from "./model-keys.js";
 
 const CACHE = new URL("../.cache/eval-sources/", import.meta.url);
 const SOURCES = {

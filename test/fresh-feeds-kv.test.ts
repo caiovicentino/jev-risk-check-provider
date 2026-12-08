@@ -36,9 +36,13 @@ test("a new isolate applies the KV release with one read, and a paid request doe
   assert.ok(Date.now() - warm < 20, "a warm isolate never waits");
 });
 
-test("the network refresh writes a release to KV once, and never over a newer one", async () => {
+test("the network refresh writes a release to KV once, and never over a newer one", async (t) => {
   // The list in use is OFAC_NEXT now: a publish one day later is newer still.
   const later = new Date(Date.parse(`${OFAC_NEXT}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
+  // That is two days after the embedded snapshot, and a date more than a day ahead of the clock
+  // is refused: on the day OFAC publishes, the feeds workflow embeds a snapshot dated today
+  // (2026-12-07: this test failed there and nothing was published). The clock follows the dates.
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse(`${later}T00:00:00Z`) });
   const r = release(later);
   const kv = memoryKv();
   let ofacSteps = 0;

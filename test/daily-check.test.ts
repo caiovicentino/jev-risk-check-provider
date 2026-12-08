@@ -2,7 +2,7 @@
 // failure, a warning or fine, from /status alone and from the unpaid 402 challenge.
 import { test } from "node:test";
 import assert from "node:assert";
-import { challengeCheck, cpuCheck, statusChecks, type Check, type State, type Status } from "../scripts/daily-check.js";
+import { challengeCheck, cpuCheck, feedsRunCheck, statusChecks, type Check, type State, type Status } from "../scripts/daily-check.js";
 
 const SOL = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp";
 const route = (network: string, margin: number | null, extra: Record<string, unknown> = {}) => ({ network, facilitator: "cdp", transfer_method: "eip3009", margin_usd: margin, margin_pct: margin === null ? null : Math.round(margin * 100000) / 10, offered: true, ...extra });
@@ -88,6 +88,29 @@ test("the Worker's CPU: a day at 1.5 times the median of the days before warns, 
   assert.equal(cpuCheck(week.slice(0, 6).concat({ date: "2026-12-04", cpu_ms: 450_000, errors: 2 }), "2026-12-05").level, "warn", "a failed invocation");
   assert.equal(cpuCheck(week.slice(0, 3), "2026-12-05").level, "info", "three days are too few to compare");
   assert.equal(cpuCheck([], "2026-12-05").level, "info");
+});
+
+test("the feeds workflow's last finished run: one that did not succeed fails, in the daily check and in the watch (2026-12-07)", () => {
+  // The scheduled run of 2026-12-07 started at 16:58 UTC, failed, and the daily check of 2026-12-08 was the first to say so.
+  const run = (conclusion: string, createdAt: string, status = "completed") => ({ conclusion, status, createdAt });
+  const before = run("success", "2026-12-06T14:24:04Z");
+  const failed = run("failure", "2026-12-07T16:58:21Z");
+  assert.deepEqual(feedsRunCheck([failed, before], Date.parse("2026-12-08T12:07:00Z")), { id: "github.feeds", level: "fail", detail: "2026-12-07T16:58:21Z completed/failure (19 h ago): nothing was published" });
+  assert.equal(feedsRunCheck([failed, before], Date.parse("2026-12-07T18:48:00Z")).level, "fail", "two hours later, at the next watch");
+  const passed = run("success", "2026-12-08T12:09:10Z");
+  assert.deepEqual(feedsRunCheck([passed, failed, before], Date.parse("2026-12-08T14:47:00Z")), { id: "github.feeds", level: "ok", detail: "2026-12-08T12:09:10Z completed/success (3 h ago)" });
+  assert.equal(feedsRunCheck([passed], Date.parse("2026-12-10T00:10:00Z")).level, "warn", "no run for more than 36 hours");
+  // Any finished run that did not succeed published nothing (2026-12-08 review): a job that timed out, a cancelled one, one that never started.
+  for (const conclusion of ["cancelled", "timed_out", "startup_failure", "action_required", "skipped", "stale", ""]) assert.equal(feedsRunCheck([run(conclusion, "2026-12-08T12:09:10Z"), before], Date.parse("2026-12-08T12:30:00Z")).level, "fail", conclusion);
+  // A run under way or queued says nothing yet: the one before it still counts, failed or not.
+  const underWay = run("", "2026-12-08T12:09:10Z", "in_progress");
+  assert.equal(feedsRunCheck([underWay, failed, before], Date.parse("2026-12-08T12:10:00Z")).level, "fail");
+  assert.equal(feedsRunCheck([run("", "2026-12-08T12:09:10Z", "queued"), before], Date.parse("2026-12-07T12:10:00Z")).level, "ok");
+  assert.deepEqual(feedsRunCheck([underWay], 0), { id: "github.feeds", level: "fail", detail: "none of the last 1 run(s) has finished" });
+  assert.deepEqual(feedsRunCheck([], 0), { id: "github.feeds", level: "fail", detail: "no run" });
+  // A date that cannot be read is not "ok", and text from GitHub is cleaned like any other.
+  assert.equal(feedsRunCheck([run("success", "soon")], Date.parse("2026-12-08T12:10:00Z")).level, "warn");
+  assert.equal(feedsRunCheck([run("fail\u001b[2Kure", "2026-12-08T12:09:10Z")], Date.parse("2026-12-08T12:10:00Z")).detail, "2026-12-08T12:09:10Z completed/fail [2Kure (0 h ago): nothing was published");
 });
 
 test("text from others reaches the report without control or bidi characters", async () => {

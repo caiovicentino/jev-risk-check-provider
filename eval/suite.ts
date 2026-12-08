@@ -1,3 +1,4 @@
+import { gatewayKey, typesafeKey } from "./model-keys.js";
 import { execSync } from "node:child_process";
 import { writeFileSync, rmSync } from "node:fs";
 import { GatewayJevClient } from "../src/backends/gateway.js";
@@ -15,7 +16,6 @@ import { evaluateGate } from "./gate.js";
 import { runRealistic } from "./realistic.js";
 import { runGrounded } from "./grounded.js";
 import { wilson } from "./stats.js";
-import { gatewayKey, typesafeKey } from "./model-keys.js";
 
 const args = process.argv.slice(2);
 const has = (f: string): boolean => args.includes(f);

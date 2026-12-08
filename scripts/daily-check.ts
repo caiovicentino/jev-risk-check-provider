@@ -194,6 +194,28 @@ export function cpuCheck(days: readonly WorkerDay[], today: string): Check {
   return { id: "worker.cpu", level: ratio >= CPU_RATIO_WARN || last.errors > 0 ? "warn" : "ok", detail: ratio >= CPU_RATIO_WARN ? `${detail}. Compare the hours with the deploys (Cloudflare analytics, workersInvocationsAdaptive)` : detail };
 }
 
+export type WorkflowRun = { conclusion: string; status: string; createdAt: string };
+/** The feeds workflow runs daily: its last run older than this many hours is reported. */
+const FEEDS_RUN_MAX_AGE_H = 36;
+
+/**
+ * The feeds workflow's last finished run, from its latest runs, newest first (pure). One that did
+ * not succeed published nothing, and the lists in use stay as they were (AGENTS.md §3.13): a
+ * failure, and a cancelled or timed-out run just as much. A run still under way does not hide the
+ * one before it. The watch reports it too: the run of 2026-12-07 failed at 16:58 UTC, after the
+ * daily check, and nothing said so for 19 hours.
+ */
+export function feedsRunCheck(runs: readonly WorkflowRun[], now: number): Check {
+  const id = "github.feeds";
+  const last = runs.find((r) => r.status === "completed");
+  if (!last) return { id, level: "fail", detail: runs.length ? `none of the last ${runs.length} run(s) has finished` : "no run" };
+  const age = (now - Date.parse(last.createdAt)) / 3_600_000;
+  const detail = `${clean(String(last.createdAt), 40)} ${clean(last.status, 40)}/${clean(String(last.conclusion || "-"), 40)} (${age.toFixed(0)} h ago)`;
+  if (last.conclusion !== "success") return { id, level: "fail", detail: `${detail}: nothing was published` };
+  // An age that is not a number (a date that cannot be read) is reported too.
+  return { id, level: age <= FEEDS_RUN_MAX_AGE_H ? "ok" : "warn", detail };
+}
+
 /** Text from others (comments, titles, errors) for a terminal and a file: control characters and every invisible one (bidi, zero-width, tags) are blanked. */
 export function clean(text: string, max = 240): string {
   const blank = text.replace(/[\u0000-\u001f\u007f-\u009f\p{Default_Ignorable_Code_Point}]/gu, " ").replace(/\s+/g, " ").trim();
@@ -225,6 +247,10 @@ function run(cmd: string, args: string[], timeoutMs = 120_000): string {
 }
 function gh<T>(args: string[]): T {
   return JSON.parse(run("gh", args)) as T;
+}
+
+function feedsRuns(): WorkflowRun[] {
+  return gh<WorkflowRun[]>(["run", "list", "--repo", REPO, "--workflow", "feeds.yml", "--limit", "5", "--json", "conclusion,status,createdAt"]);
 }
 
 /** Every page of a list endpoint: past 100 items, the newest would be on a page not read. */
@@ -350,6 +376,12 @@ async function main(): Promise<void> {
     } catch (err) {
       failing.push(`production — check could not run: ${String(err instanceof Error ? err.message : err).slice(0, 200)}`);
     }
+    try {
+      const feeds = feedsRunCheck(feedsRuns(), Date.now());
+      if (feeds.level === "fail") failing.push(`${feeds.id} — ${feeds.detail}`);
+    } catch (err) {
+      console.log(`WARN  github.feeds — check could not run: ${clean(String(err instanceof Error ? err.message : err), 200)}`);
+    }
     if (failing.length) console.log(failing.map((line) => `FAIL  ${line}`).join("\n"));
     const open = THREADS.map((t) => {
       try {
@@ -466,9 +498,7 @@ async function main(): Promise<void> {
       add("github.ci", !r ? "warn" : r.status !== "completed" ? "info" : r.conclusion === "success" ? "ok" : "fail", r ? `${r.headSha.slice(0, 7)} ${r.status}/${r.conclusion || "-"}` : "no run");
     });
     await guard("github.feeds", async () => {
-      const [r] = gh<Array<{ conclusion: string; status: string; createdAt: string }>>(["run", "list", "--repo", REPO, "--workflow", "feeds.yml", "--limit", "1", "--json", "conclusion,status,createdAt"]);
-      const age = r ? (Date.now() - Date.parse(r.createdAt)) / 3_600_000 : Infinity;
-      add("github.feeds", !r || r.conclusion === "failure" ? "fail" : age > 36 ? "warn" : "ok", r ? `${r.createdAt} ${r.status}/${r.conclusion || "-"} (${age.toFixed(0)} h ago)` : "no run");
+      checks.push(feedsRunCheck(feedsRuns(), Date.now()));
     });
     await guard("github.codeql", async () => {
       const alerts = gh<Array<{ rule?: { severity?: string; description?: string } }>>(["api", `repos/${REPO}/code-scanning/alerts?state=open&per_page=100`]);

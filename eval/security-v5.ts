@@ -15,8 +15,9 @@
 import { createHash } from "node:crypto";
 import { NETWORK_PRICES, SIMULATION_PRICE } from "../deploy/pricing.js";
 import { CREDIT_CHECK_PRICE } from "../deploy/credits.js";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
+import { dirname } from "node:path";
 import { EVAL_EVIDENCE_DIR } from "./harness.js";
 import { buildPayFetch, settlementReceipt, type PayFetch, type SettlementReceipt } from "./paid-fetch.js";
 
@@ -24,6 +25,8 @@ const BASE = process.env.X402CHECK_BASE ?? "https://x402check.xyz";
 const WALLET = "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045";
 const USER = "0x1111111111111111111111111111111111111111";
 const SOL = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp";
+/** A credit token's exact shape (deploy/credits.ts): only one that has it is saved, or sent in a header. */
+const CREDIT_TOKEN = /^x402c_[A-Za-z0-9_-]{43}$/;
 /** The published price table (deploy/pricing.ts). */
 // Expected prices come from the Worker's own table, so the suite follows a price change.
 const EXPECTED: Record<string, string> = Object.fromEntries(Object.entries(NETWORK_PRICES).map(([network, usd]) => [network, String(usd)]));
@@ -119,20 +122,27 @@ async function main(): Promise<void> {
   // Top up the probe token when there is one (its checks stay usable); otherwise mint and keep a new one.
   const tokenFile = process.env.PROBE_CREDIT_TOKEN_FILE ?? `${homedir()}/.config/paysol/x402check-credit-token`;
   const existing = existsSync(tokenFile) ? readFileSync(tokenFile, "utf8").trim() : "";
-  const probeToken = /^x402c_[A-Za-z0-9_-]{43}$/.test(existing) ? existing : "";
+  const probeToken = CREDIT_TOKEN.test(existing) ? existing : "";
+  // Before the pack is paid for (with a payer, the call above built it): a new token must have somewhere to be
+  // saved, and a file that holds something else is kept beside it, since its token may still have a balance
+  // (2026-12-07 review). After the purchase, a rename or a write that failed lost the token just paid for
+  // (2026-12-08 review).
+  if (!probeToken && payFetch) {
+    accessSync(dirname(tokenFile), constants.W_OK);
+    if (existing) renameSync(tokenFile, `${tokenFile}.unread-${Date.now()}`);
+  }
   const usd = (v: unknown) => (typeof v === "string" && /^\$\d+(\.\d+)?$/.test(v) ? Math.round(Number(v.slice(1)) * 1e6) : Number.NaN);
   const fmt = (micro: number) => `$${(micro / 1e6).toFixed(3).replace(/0$/, "")}`;
   const before = probeToken ? usd((await call("GET", "/v1/credits", undefined, { headers: { Authorization: `Bearer ${probeToken}` } })).json?.balance_usd) : 0;
   const bought = await call("POST", "/v1/credits", { amount_usd: 0.1 }, { paid: true, ...(probeToken ? { headers: { Authorization: `Bearer ${probeToken}` } } : {}) });
-  const minted = typeof bought.json?.token === "string" ? bought.json.token : "";
-  // A file that holds something else is kept beside the new one: its token may still have a balance (2026-12-07 review).
-  if (minted && !probeToken && existing) renameSync(tokenFile, `${tokenFile}.unread-${Date.now()}`);
+  // Only a token of the expected shape is saved, and sent in a header below.
+  const minted = typeof bought.json?.token === "string" && CREDIT_TOKEN.test(bought.json.token) ? bought.json.token : "";
   if (minted && !probeToken) writeFileSync(tokenFile, `${minted}\n`, { mode: 0o600 });
   const token = probeToken || minted;
   const hashed = token ? `sha256:${createHash("sha256").update(token).digest("hex").slice(0, 12)}` : "none";
   const credited = usd(bought.json?.balance_usd);
   if (bought.status === 0 || (bought.status === 402 && !minted && !probeToken)) add("credits_buy", null, `not paid (status ${bought.status})`);
-  else add("credits_buy", bought.status === 200 && /^x402c_[A-Za-z0-9_-]{43}$/.test(token) && credited === before + 100_000 && !!settlementReceipt(bought.headers)?.transaction, `HTTP ${bought.status} token ${hashed} (${probeToken ? "topped up" : "new, saved"}) balance ${fmt(before)} → ${String(bought.json?.balance_usd)} (one settlement for 100 checks)`);
+  else add("credits_buy", bought.status === 200 && CREDIT_TOKEN.test(token) && credited === before + 100_000 && !!settlementReceipt(bought.headers)?.transaction, `HTTP ${bought.status} token ${hashed} (${probeToken ? "topped up" : "new, saved"}) balance ${fmt(before)} → ${String(bought.json?.balance_usd)} (one settlement for 100 checks)`);
 
   if (token && bought.status === 200) {
     const auth = { Authorization: `Bearer ${token}` };

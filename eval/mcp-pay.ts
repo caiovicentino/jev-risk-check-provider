@@ -75,6 +75,10 @@ async function main(): Promise<void> {
         context: "eval/mcp-pay: a paid risk check bought through x402check_pay",
       },
     });
+    // Before anything of the answer is printed or written: its error message and the report below both carry it.
+    // A secret is looked for as it is and as JSON writes it (2026-12-08 review).
+    const secrets = [payerKey.slice(2), creditToken].flatMap((x) => [x, JSON.stringify(x).slice(1, -1)]).map((x) => x.toLowerCase());
+    if (secrets.some((x) => `${JSON.stringify(answer)}${stderr}`.toLowerCase().includes(x))) throw new Error("a secret appeared in the tool output or on stderr");
     if (answer.error) throw new Error(`tools/call failed: ${answer.error.message ?? "unknown"}`);
     const s = (answer.result?.structuredContent ?? {}) as Record<string, unknown>;
     const text = ((answer.result?.content as Array<{ text?: string }> | undefined)?.[0]?.text ?? "").split("\n");
@@ -85,8 +89,6 @@ async function main(): Promise<void> {
     } catch {
       result = undefined;
     }
-    const secrets = [payerKey.slice(2).toLowerCase(), creditToken.toLowerCase()];
-    const leaked = secrets.some((x) => `${JSON.stringify(answer)}${stderr}`.toLowerCase().includes(x));
     const report = {
       timestamp: new Date().toISOString(),
       base: BASE,
@@ -98,13 +100,12 @@ async function main(): Promise<void> {
       reasons: s.reasons,
       payment: s.payment,
       response: { status: response?.status, result_checked: result?.checked, result_tier: result?.tier, result_has_jws: typeof result?.jws === "string" },
-      secrets_in_output_or_stderr: leaked,
+      secrets_in_output_or_stderr: false,
       text: text.slice(0, 8),
     };
     mkdirSync(EVAL_EVIDENCE_DIR, { recursive: true });
     writeFileSync(`${EVAL_EVIDENCE_DIR}/mcp-pay-report.json`, JSON.stringify(report, null, 2));
     console.log(JSON.stringify(report, null, 1));
-    if (leaked) throw new Error("a secret appeared in the tool output or on stderr");
   } finally {
     child.kill();
   }

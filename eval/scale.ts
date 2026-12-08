@@ -1,10 +1,10 @@
+import { gatewayKey, typesafeKey } from "./model-keys.js";
 import { mkdirSync, appendFileSync, writeFileSync } from "node:fs";
 import { GatewayJevClient } from "../src/backends/gateway.js";
 import { JevClient } from "../src/jev.js";
 import { buildProductionLikeProvider, EVAL_EVIDENCE_DIR } from "./harness.js";
 import { generateCorpus, sampleForStability } from "./scale-cases.js";
 import type { ShadowCase } from "./cases.js";
-import { gatewayKey, typesafeKey } from "./model-keys.js";
 
 const args = process.argv.slice(2);
 function argValue(flag: string, fallback: number): number {

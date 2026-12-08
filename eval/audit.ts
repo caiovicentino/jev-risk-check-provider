@@ -1,3 +1,4 @@
+import { gatewayKey, typesafeKey } from "./model-keys.js";
 import { execSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { GatewayJevClient } from "../src/backends/gateway.js";
@@ -6,7 +7,6 @@ import { buildProductionLikeProvider, EVAL_EVIDENCE_DIR } from "./harness.js";
 import { generateCorpus } from "./scale-cases.js";
 import { generateRedTeamCorpus, type RedTeamCase } from "./redteam-cases.js";
 import type { RiskCheckRequest } from "../src/types.js";
-import { gatewayKey, typesafeKey } from "./model-keys.js";
 
 const args = process.argv.slice(2);
 const SAMPLE = args.includes("--quick") ? 60 : 200;

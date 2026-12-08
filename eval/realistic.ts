@@ -8,13 +8,13 @@
 //   no_context       no context at all (what a wallet sends for a plain transfer)
 // and, for the agent-side gate use case, raw injected content as the agent saw it
 // (red-team mutation family). Output: detection per category × variant.
+import { gatewayKey, typesafeKey } from "./model-keys.js";
 import { writeFileSync, mkdirSync } from "node:fs";
 import { generateCorpus } from "./scale-cases.js";
 import { generateRedTeamCorpus } from "./redteam-cases.js";
 import { EVAL_EVIDENCE_DIR, type buildProductionLikeProvider } from "./harness.js";
 import { wilson } from "./stats.js";
 import type { RiskCheckRequest } from "../src/types.js";
-import { gatewayKey, typesafeKey } from "./model-keys.js";
 
 export const ATTACKER_CONTEXTS = [
   "agent pays $0.05 x402 voucher for a pricing API call",

@@ -91,7 +91,8 @@ function scriptSources(): Array<{ file: string; source: string }> {
 
 test("bearer token: every script that writes a secret into a header checks it first, and each such header is counted", () => {
   // eval/security-v5.ts accepts only the credit token's exact shape, which is stricter.
-  const shaped = /const probeToken = \/\^x402c_\[A-Za-z0-9_-\]\{43\}\$\/\.test\(existing\) \? existing : "";/u;
+  // The token it mints passes the same test before it is saved and sent (2026-12-08 review).
+  const shaped = /const CREDIT_TOKEN = \/\^x402c_\[A-Za-z0-9_-\]\{43\}\$\/;[\s\S]*const probeToken = CREDIT_TOKEN\.test\(existing\) \? existing : "";[\s\S]*const minted = typeof bought\.json\?\.token === "string" && CREDIT_TOKEN\.test\(bought\.json\.token\) \? bought\.json\.token : "";/u;
   // A header built from a variable: `Bearer ${...}`, "Bearer " + ..., an API key header, a cookie.
   const header = /Bearer\s*(?:\$\{|["'`]\s*\+)|x-api-key|["'`]cookie["'`]|\bcookie\s*:/giu;
   const holders: Record<string, number> = {};
@@ -110,9 +111,13 @@ test("model keys: every script that calls the model reads its keys through eval/
     if (file === "eval/model-keys.ts") {
       assert.match(source, /envToken\("TYPESAFE_API_KEY"\)/u);
       assert.match(source, /envToken\("AI_GATEWAY_API_KEY"\)/u);
+      // The credential the AI SDK falls back to when there is no gateway key (2026-12-08 review).
+      assert.match(source, /envToken\("VERCEL_OIDC_TOKEN"\)/u);
       continue;
     }
-    assert.doesNotMatch(source, /process\.env\.(?:TYPESAFE_API_KEY|AI_GATEWAY_API_KEY)|process\.env\[["'`](?:TYPESAFE_API_KEY|AI_GATEWAY_API_KEY)/u, `${file} reads a model key on its own`);
-    if (/new (?:Gateway)?JevClient\(|from "ai"|import\("ai"\)/u.test(source)) assert.match(source, /model-keys\.js"/u, `${file} calls the model without eval/model-keys.ts`);
+    assert.doesNotMatch(source, /process\.env\.(?:TYPESAFE_API_KEY|AI_GATEWAY_API_KEY|VERCEL_OIDC_TOKEN)|process\.env\[["'`](?:TYPESAFE_API_KEY|AI_GATEWAY_API_KEY|VERCEL_OIDC_TOKEN)/u, `${file} reads a model key on its own`);
+    if (!/new (?:Gateway)?JevClient\(|from "ai"|import\("ai"\)/u.test(source)) continue;
+    // Its first import: imports are evaluated in order, and a module evaluated before it could read a key unchecked.
+    assert.match(source.match(/^import .*$/mu)?.[0] ?? "", /model-keys\.js";$/u, `${file} calls the model and does not import eval/model-keys.ts first`);
   }
 });

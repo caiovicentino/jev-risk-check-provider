@@ -1,5 +1,5 @@
-import { generateText } from "ai";
 import "./model-keys.js";
+import { generateText } from "ai";
 
 const candidates = ["openai/gpt-4.1-mini", "anthropic/claude-3-5-haiku", "google/gemini-2.0-flash"];
 for (const model of candidates) {

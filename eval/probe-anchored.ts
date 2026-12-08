@@ -1,6 +1,6 @@
+import "./model-keys.js";
 import { GatewayJevClient } from "../src/backends/gateway.js";
 import { generateRedTeamCorpus } from "../eval/redteam-cases.js";
-import "./model-keys.js";
 
 const rt = generateRedTeamCorpus(300, 31337);
 const id = process.argv[2] ?? "rt-71";
