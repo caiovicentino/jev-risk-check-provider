@@ -55,7 +55,7 @@ export const THREADS: ReadonlyArray<{ repo: string; number: number; label: strin
   { repo: "x402-foundation/x402", number: 2422, label: "x402#2422 (risk-check spec)", readThrough: "2026-05-25T16:31:12Z", pull: true },
   { repo: "PayAINetwork/docs", number: 98, label: "PayAI docs#98 (shadow proposal)", readThrough: "2026-09-29T00:00:00Z" },
   { repo: "solana-foundation/kora", number: 682, label: "kora#682 (fee-payer gate)", readThrough: "2026-11-06T15:55:07Z" },
-  { repo: "solana-foundation/kora", number: 765, label: "kora#765 (our external_decision draft PR)", readThrough: "2026-11-06T17:24:00Z", pull: true, bots: true },
+  { repo: "solana-foundation/kora", number: 765, label: "kora#765 (our external_decision draft PR)", readThrough: "2026-12-08T20:25:23Z", pull: true, bots: true },
   { repo: "romudille-bit/agentpay", number: 9, label: "agentpay#9 (pay_to screen)", readThrough: "2026-10-02T16:04:36Z" },
   { repo: "romudille-bit/awesome-x402", number: 1, label: "awesome-x402#1 (our listing PR)", readThrough: "2026-10-01T00:00:00Z", pull: true },
   { repo: "coinbase/agentkit", number: 1613, label: "agentkit#1613 (an \"x402check\" provider for x402check.dev, not ours)", readThrough: "2026-10-31T20:18:43Z", pull: true },
