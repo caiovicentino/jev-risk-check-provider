@@ -11,15 +11,17 @@
 //
 // The pack tops up the probe credit token (~/.config/paysol/x402check-credit-token, or
 // PROBE_CREDIT_TOKEN_FILE) when there is one, so its checks stay usable by later probes; without
-// it a new token is minted and saved there (mode 600). Earlier runs discarded each new token.
+// it a new token is minted and saved there (mode 600; its place is reserved before the pack is
+// paid for, eval/token-file.ts). Earlier runs discarded each new token.
 import { createHash } from "node:crypto";
 import { NETWORK_PRICES, SIMULATION_PRICE } from "../deploy/pricing.js";
 import { CREDIT_CHECK_PRICE } from "../deploy/credits.js";
-import { accessSync, constants, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname } from "node:path";
+import { bearerToken } from "../scripts/bearer.js";
 import { EVAL_EVIDENCE_DIR } from "./harness.js";
 import { buildPayFetch, settlementReceipt, type PayFetch, type SettlementReceipt } from "./paid-fetch.js";
+import { reserveTokenFile } from "./token-file.js";
 
 const BASE = process.env.X402CHECK_BASE ?? "https://x402check.xyz";
 const WALLET = "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045";
@@ -123,26 +125,36 @@ async function main(): Promise<void> {
   const tokenFile = process.env.PROBE_CREDIT_TOKEN_FILE ?? `${homedir()}/.config/paysol/x402check-credit-token`;
   const existing = existsSync(tokenFile) ? readFileSync(tokenFile, "utf8").trim() : "";
   const probeToken = CREDIT_TOKEN.test(existing) ? existing : "";
-  // Before the pack is paid for (with a payer, the call above built it): a new token must have somewhere to be
-  // saved, and a file that holds something else is kept beside it, since its token may still have a balance
-  // (2026-12-07 review). After the purchase, a rename or a write that failed lost the token just paid for
-  // (2026-12-08 review).
-  if (!probeToken && payFetch) {
-    accessSync(dirname(tokenFile), constants.W_OK);
-    if (existing) renameSync(tokenFile, `${tokenFile}.unread-${Date.now()}`);
-  }
+  // Before the pack is paid for (with a payer, the call above built it): a new token's place is reserved
+  // (eval/token-file.ts), so the purchase is not made when the token could not then be saved. A file that
+  // holds something else is kept beside the new one, since its token may still have a balance (2026-12-07
+  // review), and only once a token was bought (2026-12-09 review).
+  const place = !probeToken && payFetch ? reserveTokenFile(tokenFile) : null;
   const usd = (v: unknown) => (typeof v === "string" && /^\$\d+(\.\d+)?$/.test(v) ? Math.round(Number(v.slice(1)) * 1e6) : Number.NaN);
   const fmt = (micro: number) => `$${(micro / 1e6).toFixed(3).replace(/0$/, "")}`;
   const before = probeToken ? usd((await call("GET", "/v1/credits", undefined, { headers: { Authorization: `Bearer ${probeToken}` } })).json?.balance_usd) : 0;
-  const bought = await call("POST", "/v1/credits", { amount_usd: 0.1 }, { paid: true, ...(probeToken ? { headers: { Authorization: `Bearer ${probeToken}` } } : {}) });
-  // Only a token of the expected shape is saved, and sent in a header below.
-  const minted = typeof bought.json?.token === "string" && CREDIT_TOKEN.test(bought.json.token) ? bought.json.token : "";
-  if (minted && !probeToken) writeFileSync(tokenFile, `${minted}\n`, { mode: 0o600 });
+  let bought: Res;
+  // What the purchase minted, when it is one token (scripts/bearer.ts): it was paid for, so it is saved whatever
+  // its shape. A token whose shape changed was left unsaved, and each run then bought a pack and lost it
+  // (2026-12-09 review).
+  let paidFor = "";
+  try {
+    bought = await call("POST", "/v1/credits", { amount_usd: 0.1 }, { paid: true, ...(probeToken ? { headers: { Authorization: `Bearer ${probeToken}` } } : {}) });
+    paidFor = (typeof bought.json?.token === "string" ? bearerToken(bought.json.token, "the minted token", () => undefined) : undefined) ?? "";
+  } catch (err) {
+    place?.drop();
+    throw err;
+  }
+  if (paidFor) place?.keep(paidFor);
+  else place?.drop();
+  // Only a token of the expected shape is sent in a header below.
+  const minted = CREDIT_TOKEN.test(paidFor) ? paidFor : "";
   const token = probeToken || minted;
-  const hashed = token ? `sha256:${createHash("sha256").update(token).digest("hex").slice(0, 12)}` : "none";
+  const hashed = token || paidFor ? `sha256:${createHash("sha256").update(token || paidFor).digest("hex").slice(0, 12)}` : "none";
+  const kept = probeToken ? "topped up" : minted ? "new, saved" : paidFor ? "new, saved, not a credit token's shape: not used" : "none minted";
   const credited = usd(bought.json?.balance_usd);
-  if (bought.status === 0 || (bought.status === 402 && !minted && !probeToken)) add("credits_buy", null, `not paid (status ${bought.status})`);
-  else add("credits_buy", bought.status === 200 && CREDIT_TOKEN.test(token) && credited === before + 100_000 && !!settlementReceipt(bought.headers)?.transaction, `HTTP ${bought.status} token ${hashed} (${probeToken ? "topped up" : "new, saved"}) balance ${fmt(before)} → ${String(bought.json?.balance_usd)} (one settlement for 100 checks)`);
+  if (bought.status === 0 || (bought.status === 402 && !paidFor && !probeToken)) add("credits_buy", null, `not paid (status ${bought.status})`);
+  else add("credits_buy", bought.status === 200 && CREDIT_TOKEN.test(token) && credited === before + 100_000 && !!settlementReceipt(bought.headers)?.transaction, `HTTP ${bought.status} token ${hashed} (${kept}) balance ${fmt(before)} → ${String(bought.json?.balance_usd)} (one settlement for 100 checks)`);
 
   if (token && bought.status === 200) {
     const auth = { Authorization: `Bearer ${token}` };

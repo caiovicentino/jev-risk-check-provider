@@ -89,10 +89,25 @@ function scriptSources(): Array<{ file: string; source: string }> {
   return out;
 }
 
+/**
+ * Whether an import line makes its module run. tsx drops an import whose names the file never uses, and a
+ * type import, and the module is then never evaluated (2026-12-09 review). `rest` is the file without that line.
+ */
+function importRuns(line: string, rest: string): boolean {
+  if (/^import\s+["']/u.test(line)) return true;
+  if (/^import\s+type\b/u.test(line)) return false;
+  const names = (line.match(/\{([^}]*)\}/u)?.[1] ?? "")
+    .split(",")
+    .map((name) => name.trim())
+    .filter((name) => name && !/^type\s/u.test(name))
+    .map((name) => name.split(/\s+as\s+/u).pop() ?? "");
+  return names.some((name) => new RegExp(`(?<![\\w$])${name.replace(/\$/gu, "\\$")}(?![\\w$])`, "u").test(rest));
+}
+
 test("bearer token: every script that writes a secret into a header checks it first, and each such header is counted", () => {
   // eval/security-v5.ts accepts only the credit token's exact shape, which is stricter.
-  // The token it mints passes the same test before it is saved and sent (2026-12-08 review).
-  const shaped = /const CREDIT_TOKEN = \/\^x402c_\[A-Za-z0-9_-\]\{43\}\$\/;[\s\S]*const probeToken = CREDIT_TOKEN\.test\(existing\) \? existing : "";[\s\S]*const minted = typeof bought\.json\?\.token === "string" && CREDIT_TOKEN\.test\(bought\.json\.token\) \? bought\.json\.token : "";/u;
+  // The token it mints passes the same test before it is sent (2026-12-08 review); it is saved when it is one token, whatever its shape (2026-12-09 review).
+  const shaped = /const CREDIT_TOKEN = \/\^x402c_\[A-Za-z0-9_-\]\{43\}\$\/;[\s\S]*const probeToken = CREDIT_TOKEN\.test\(existing\) \? existing : "";[\s\S]*paidFor = \(typeof bought\.json\?\.token === "string" \? bearerToken\(bought\.json\.token, [\s\S]*const minted = CREDIT_TOKEN\.test\(paidFor\) \? paidFor : "";\n\s*const token = probeToken \|\| minted;/u;
   // A header built from a variable: `Bearer ${...}`, "Bearer " + ..., an API key header, a cookie.
   const header = /Bearer\s*(?:\$\{|["'`]\s*\+)|x-api-key|["'`]cookie["'`]|\bcookie\s*:/giu;
   const holders: Record<string, number> = {};
@@ -118,6 +133,19 @@ test("model keys: every script that calls the model reads its keys through eval/
     assert.doesNotMatch(source, /process\.env\.(?:TYPESAFE_API_KEY|AI_GATEWAY_API_KEY|VERCEL_OIDC_TOKEN)|process\.env\[["'`](?:TYPESAFE_API_KEY|AI_GATEWAY_API_KEY|VERCEL_OIDC_TOKEN)/u, `${file} reads a model key on its own`);
     if (!/new (?:Gateway)?JevClient\(|from "ai"|import\("ai"\)/u.test(source)) continue;
     // Its first import: imports are evaluated in order, and a module evaluated before it could read a key unchecked.
-    assert.match(source.match(/^import .*$/mu)?.[0] ?? "", /model-keys\.js";$/u, `${file} calls the model and does not import eval/model-keys.ts first`);
+    const first = source.match(/^import .*$/mu)?.[0] ?? "";
+    assert.match(first, /model-keys\.js";$/u, `${file} calls the model and does not import eval/model-keys.ts first`);
+    assert.ok(importRuns(first, source.replace(first, "")), `${file} imports eval/model-keys.ts in a form that is dropped when the script is compiled`);
   }
+});
+
+test("model keys: an import that the compiler drops does not count as importing the module", () => {
+  assert.ok(importRuns('import "./model-keys.js";', ""));
+  assert.ok(importRuns('import { gatewayKey } from "./model-keys.js";', "const key = gatewayKey();"));
+  assert.ok(importRuns('import { gatewayKey as key, typesafeKey } from "./model-keys.js";', "run(key);"));
+  assert.ok(!importRuns('import { gatewayKey } from "./model-keys.js";', "const gatewayKeys = 1;"), "a name that is never used");
+  assert.ok(!importRuns('import { gatewayKey as key } from "./model-keys.js";', "gatewayKey();"), "the name it was imported under is what counts");
+  assert.ok(!importRuns('import type { Keys } from "./model-keys.js";', "const k: Keys = {};"), "a type import");
+  assert.ok(!importRuns('import { type Keys } from "./model-keys.js";', "const k: Keys = {};"), "a type name");
+  assert.ok(!importRuns('import {} from "./model-keys.js";', ""));
 });

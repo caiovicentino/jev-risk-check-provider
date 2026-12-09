@@ -194,7 +194,7 @@ export function cpuCheck(days: readonly WorkerDay[], today: string): Check {
   return { id: "worker.cpu", level: ratio >= CPU_RATIO_WARN || last.errors > 0 ? "warn" : "ok", detail: ratio >= CPU_RATIO_WARN ? `${detail}. Compare the hours with the deploys (Cloudflare analytics, workersInvocationsAdaptive)` : detail };
 }
 
-export type WorkflowRun = { conclusion: string; status: string; createdAt: string };
+export type WorkflowRun = { conclusion: string; status: string; createdAt: string; updatedAt?: string };
 /** The feeds workflow runs daily: its last run older than this many hours is reported. */
 const FEEDS_RUN_MAX_AGE_H = 36;
 
@@ -204,16 +204,38 @@ const FEEDS_RUN_MAX_AGE_H = 36;
  * failure, and a cancelled or timed-out run just as much. A run still under way does not hide the
  * one before it. The watch reports it too: the run of 2026-12-07 failed at 16:58 UTC, after the
  * daily check, and nothing said so for 19 hours.
+ *
+ * Two false alarms are left out (2026-12-09 review). A waiting run that a newer one replaced is
+ * cancelled by the workflow's concurrency group while that newer one is still queued or running: it
+ * says nothing, and the newer run will. A run that was run again keeps its first date: its age is
+ * counted from when it last changed.
  */
 export function feedsRunCheck(runs: readonly WorkflowRun[], now: number): Check {
   const id = "github.feeds";
-  const last = runs.find((r) => r.status === "completed");
+  const replaced = (r: WorkflowRun, i: number) => r.conclusion === "cancelled" && runs.slice(0, i).some((newer) => newer.status !== "completed");
+  const last = runs.find((r, i) => r.status === "completed" && !replaced(r, i));
   if (!last) return { id, level: "fail", detail: runs.length ? `none of the last ${runs.length} run(s) has finished` : "no run" };
-  const age = (now - Date.parse(last.createdAt)) / 3_600_000;
-  const detail = `${clean(String(last.createdAt), 40)} ${clean(last.status, 40)}/${clean(String(last.conclusion || "-"), 40)} (${age.toFixed(0)} h ago)`;
+  const at = String(last.updatedAt || last.createdAt);
+  const age = (now - Date.parse(at)) / 3_600_000;
+  const detail = `${clean(at, 40)} ${clean(last.status, 40)}/${clean(String(last.conclusion || "-"), 40)} (${age.toFixed(0)} h ago)`;
   if (last.conclusion !== "success") return { id, level: "fail", detail: `${detail}: nothing was published` };
   // An age that is not a number (a date that cannot be read) is reported too.
   return { id, level: age <= FEEDS_RUN_MAX_AGE_H ? "ok" : "warn", detail };
+}
+
+/** What the watch says about the feeds workflow (pure, given how the runs are read): its failure, or that it could not be read. */
+export function feedsWatch(read: () => readonly WorkflowRun[], now: number): { fail?: string; warn?: string } {
+  try {
+    const feeds = feedsRunCheck(read(), now);
+    return feeds.level === "fail" ? { fail: `${feeds.id} — ${feeds.detail}` } : {};
+  } catch (err) {
+    return { warn: `github.feeds — check could not run: ${errorText(err)}` };
+  }
+}
+
+/** An error for a report line: a failed command's message carries its stderr on lines of its own, so it is cleaned like any text from others. */
+export function errorText(err: unknown): string {
+  return clean(String(err instanceof Error ? err.message : err), 200);
 }
 
 /** Text from others (comments, titles, errors) for a terminal and a file: control characters and every invisible one (bidi, zero-width, tags) are blanked. */
@@ -250,7 +272,7 @@ function gh<T>(args: string[]): T {
 }
 
 function feedsRuns(): WorkflowRun[] {
-  return gh<WorkflowRun[]>(["run", "list", "--repo", REPO, "--workflow", "feeds.yml", "--limit", "5", "--json", "conclusion,status,createdAt"]);
+  return gh<WorkflowRun[]>(["run", "list", "--repo", REPO, "--workflow", "feeds.yml", "--limit", "5", "--json", "conclusion,status,createdAt,updatedAt"]);
 }
 
 /** Every page of a list endpoint: past 100 items, the newest would be on a page not read. */
@@ -374,20 +396,17 @@ async function main(): Promise<void> {
       if (!status) failing.push(`status — HTTP ${statusRes.status}: not JSON`);
       else failing.push(...statusChecks(status, prev).filter((c) => c.level === "fail").map((c) => `${c.id} — ${c.detail}`));
     } catch (err) {
-      failing.push(`production — check could not run: ${String(err instanceof Error ? err.message : err).slice(0, 200)}`);
+      failing.push(`production — check could not run: ${errorText(err)}`);
     }
-    try {
-      const feeds = feedsRunCheck(feedsRuns(), Date.now());
-      if (feeds.level === "fail") failing.push(`${feeds.id} — ${feeds.detail}`);
-    } catch (err) {
-      console.log(`WARN  github.feeds — check could not run: ${clean(String(err instanceof Error ? err.message : err), 200)}`);
-    }
+    const feeds = feedsWatch(feedsRuns, Date.now());
+    if (feeds.fail) failing.push(feeds.fail);
+    if (feeds.warn) console.log(`WARN  ${feeds.warn}`);
     if (failing.length) console.log(failing.map((line) => `FAIL  ${line}`).join("\n"));
     const open = THREADS.map((t) => {
       try {
         return unanswered(t);
       } catch (err) {
-        return `${t.label}: check could not run: ${String(err instanceof Error ? err.message : err).slice(0, 200)}`;
+        return `${t.label}: check could not run: ${errorText(err)}`;
       }
     }).filter((line): line is string => line !== undefined);
     console.log(open.length ? open.map((line) => `WARN  ${line}`).join("\n") : `OK    threads — the last word is ours, or read, in all ${THREADS.length}`);
@@ -405,7 +424,7 @@ async function main(): Promise<void> {
     try {
       await fn();
     } catch (err) {
-      add(id, "warn", `check could not run: ${String(err instanceof Error ? err.message : err).slice(0, 200)}`);
+      add(id, "warn", `check could not run: ${errorText(err)}`);
     }
   };
   const now = new Date();
@@ -538,7 +557,7 @@ async function main(): Promise<void> {
           seen[key] = { comments: issue.comments, updated_at: issue.updated_at };
           if (open && !checks.some((c) => c.id === `threads.${key}`)) add(`threads.${key}`, "warn", open);
         } catch (err) {
-          add(`threads.${key}`, "warn", `${t.label}: check could not run: ${clean(String(err instanceof Error ? err.message : err), 200)}`);
+          add(`threads.${key}`, "warn", `${t.label}: check could not run: ${errorText(err)}`);
         }
       }
       next.threads = seen;

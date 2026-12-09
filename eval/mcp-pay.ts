@@ -41,9 +41,12 @@ async function main(): Promise<void> {
   });
   let stderr = "";
   child.stderr.on("data", (d: Buffer) => (stderr += d.toString()));
+  const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
   const pending = new Map<number, (m: RpcMessage) => void>();
+  let stdout = "";
   let buffer = "";
   child.stdout.on("data", (d: Buffer) => {
+    stdout += d.toString();
     buffer += d.toString();
     for (let nl = buffer.indexOf("\n"); nl >= 0; nl = buffer.indexOf("\n")) {
       const line = buffer.slice(0, nl).trim();
@@ -76,9 +79,15 @@ async function main(): Promise<void> {
       },
     });
     // Before anything of the answer is printed or written: its error message and the report below both carry it.
-    // A secret is looked for as it is and as JSON writes it (2026-12-08 review).
+    // A secret is looked for as it is and as JSON writes it (2026-12-08 review), in all the server wrote: its
+    // input is closed and both its streams are read to their end first, so the answer to `initialize`, any other
+    // message and what reached stderr after the answer are searched too (2026-12-09 review).
+    child.stdin.end();
+    const stop = setTimeout(() => child.kill(), 5_000);
+    await closed;
+    clearTimeout(stop);
     const secrets = [payerKey.slice(2), creditToken].flatMap((x) => [x, JSON.stringify(x).slice(1, -1)]).map((x) => x.toLowerCase());
-    if (secrets.some((x) => `${JSON.stringify(answer)}${stderr}`.toLowerCase().includes(x))) throw new Error("a secret appeared in the tool output or on stderr");
+    if (secrets.some((x) => `${stdout}${stderr}`.toLowerCase().includes(x))) throw new Error("a secret appeared in the tool output or on stderr");
     if (answer.error) throw new Error(`tools/call failed: ${answer.error.message ?? "unknown"}`);
     const s = (answer.result?.structuredContent ?? {}) as Record<string, unknown>;
     const text = ((answer.result?.content as Array<{ text?: string }> | undefined)?.[0]?.text ?? "").split("\n");

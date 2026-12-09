@@ -2,6 +2,7 @@
 // failure, a warning or fine, from /status alone and from the unpaid 402 challenge.
 import { test } from "node:test";
 import assert from "node:assert";
+import { readFileSync } from "node:fs";
 import { challengeCheck, cpuCheck, feedsRunCheck, statusChecks, type Check, type State, type Status } from "../scripts/daily-check.js";
 
 const SOL = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp";
@@ -111,6 +112,37 @@ test("the feeds workflow's last finished run: one that did not succeed fails, in
   // A date that cannot be read is not "ok", and text from GitHub is cleaned like any other.
   assert.equal(feedsRunCheck([run("success", "soon")], Date.parse("2026-12-08T12:10:00Z")).level, "warn");
   assert.equal(feedsRunCheck([run("fail\u001b[2Kure", "2026-12-08T12:09:10Z")], Date.parse("2026-12-08T12:10:00Z")).detail, "2026-12-08T12:09:10Z completed/fail [2Kure (0 h ago): nothing was published");
+  assert.equal(feedsRunCheck([run("success", "2026-12-08\u001b[2K\nFAIL  healthz")], Date.parse("2026-12-08T12:10:00Z")).detail, "2026-12-08 [2K FAIL healthz completed/success (NaN h ago)");
+  // A waiting run that a newer one replaced is cancelled while the newer one is queued or under way: the run before it counts (2026-12-09 review).
+  const replaced = run("cancelled", "2026-12-08T12:05:00Z");
+  assert.equal(feedsRunCheck([underWay, replaced, before], Date.parse("2026-12-07T12:10:00Z")).level, "ok");
+  assert.equal(feedsRunCheck([underWay, replaced, failed, before], Date.parse("2026-12-08T12:10:00Z")).level, "fail");
+  assert.equal(feedsRunCheck([passed, replaced, before], Date.parse("2026-12-08T12:30:00Z")).level, "ok");
+  assert.equal(feedsRunCheck([replaced, underWay, before], Date.parse("2026-12-08T12:30:00Z")).level, "fail", "a cancelled run with none newer under way");
+  // A run that was run again keeps its first date: its age is counted from when it last changed.
+  assert.deepEqual(feedsRunCheck([{ ...before, updatedAt: "2026-12-08T12:09:10Z" }], Date.parse("2026-12-08T14:47:00Z")), { id: "github.feeds", level: "ok", detail: "2026-12-08T12:09:10Z completed/success (3 h ago)" });
+});
+
+test("the watch's line for the feeds workflow: a failure, nothing for a run that passed, and an error on one line", async () => {
+  const { feedsWatch, errorText } = await import("../scripts/daily-check.js");
+  const run = (conclusion: string, createdAt: string) => ({ conclusion, status: "completed", createdAt });
+  const now = Date.parse("2026-12-07T18:48:00Z");
+  assert.deepEqual(feedsWatch(() => [run("failure", "2026-12-07T16:58:21Z")], now), { fail: "github.feeds — 2026-12-07T16:58:21Z completed/failure (2 h ago): nothing was published" });
+  assert.deepEqual(feedsWatch(() => [run("success", "2026-12-07T16:58:21Z")], now), {});
+  assert.deepEqual(feedsWatch(() => [run("success", "2026-12-01T16:58:21Z")], now), {}, "an old run is the daily check's warning, not the watch's");
+  // A failed command's message carries its stderr on lines of its own (2026-12-09 review).
+  const failed = () => {
+    throw new Error("Command failed: gh run list\nGet \"https://api.github.com/\": EOF\n\u001b[2KFAIL  healthz");
+  };
+  assert.deepEqual(feedsWatch(failed, now), { warn: 'github.feeds — check could not run: Command failed: gh run list Get "https://api.github.com/": EOF [2KFAIL healthz' });
+  assert.equal(errorText("a\nb"), "a b");
+  assert.equal(errorText(new Error("x".repeat(300))).length, 200);
+  // Both runs read the last five runs through it, and no report line carries an error as it came.
+  const source = readFileSync(new URL("../scripts/daily-check.ts", import.meta.url), "utf8");
+  assert.match(source, /"--limit", "5", "--json", "conclusion,status,createdAt,updatedAt"/u);
+  assert.match(source, /const feeds = feedsWatch\(feedsRuns, Date\.now\(\)\);\n\s*if \(feeds\.fail\) failing\.push\(feeds\.fail\);\n\s*if \(feeds\.warn\) console\.log\(`WARN {2}\$\{feeds\.warn\}`\);/u);
+  assert.match(source, /await guard\("github\.feeds", async \(\) => \{\n\s*checks\.push\(feedsRunCheck\(feedsRuns\(\), Date\.now\(\)\)\);/u);
+  assert.equal(source.match(/err instanceof Error \? err\.message : err/gu)?.length, 1, "errors reach a report line through errorText");
 });
 
 test("text from others reaches the report without control or bidi characters", async () => {
