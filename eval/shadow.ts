@@ -1,3 +1,4 @@
+import "./model-keys.js";
 import { gatewayKey, typesafeKey } from "./model-keys.js";
 import { appendEntries, buildProductionLikeProvider, runCases, withLabelDerivedScreening, LIVE_LOG } from "./harness.js";
 import { JevClient } from "../src/jev.js";

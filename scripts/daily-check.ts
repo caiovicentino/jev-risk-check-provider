@@ -209,12 +209,17 @@ const FEEDS_RUN_MAX_AGE_H = 36;
  * cancelled by the workflow's concurrency group while that newer one is still queued or running: it
  * says nothing, and the newer run will. A run that was run again keeps its first date: its age is
  * counted from when it last changed.
+ *
+ * What that rule hides (2026-12-10 review): a run that was cancelled for another reason, such as a
+ * job that reached its timeout, is passed over as well while a newer run is unfinished. GitHub's run
+ * list does not tell the two apart. It lasts until the newer run ends, at most its jobs' timeouts,
+ * and that run then says whether the lists were published.
  */
 export function feedsRunCheck(runs: readonly WorkflowRun[], now: number): Check {
   const id = "github.feeds";
   const replaced = (r: WorkflowRun, i: number) => r.conclusion === "cancelled" && runs.slice(0, i).some((newer) => newer.status !== "completed");
   const last = runs.find((r, i) => r.status === "completed" && !replaced(r, i));
-  if (!last) return { id, level: "fail", detail: runs.length ? `none of the last ${runs.length} run(s) has finished` : "no run" };
+  if (!last) return { id, level: "fail", detail: runs.length ? `none of the last ${runs.length} run(s) has finished, or each that has was cancelled for a newer one` : "no run" };
   const at = String(last.updatedAt || last.createdAt);
   const age = (now - Date.parse(at)) / 3_600_000;
   const detail = `${clean(at, 40)} ${clean(last.status, 40)}/${clean(String(last.conclusion || "-"), 40)} (${age.toFixed(0)} h ago)`;
@@ -235,7 +240,13 @@ export function feedsWatch(read: () => readonly WorkflowRun[], now: number): { f
 
 /** An error for a report line: a failed command's message carries its stderr on lines of its own, so it is cleaned like any text from others. */
 export function errorText(err: unknown): string {
-  return clean(String(err instanceof Error ? err.message : err), 200);
+  let text: string;
+  try {
+    text = String(err instanceof Error ? err.message : err);
+  } catch {
+    text = "an error that has no text";
+  }
+  return clean(text, 200);
 }
 
 /** Text from others (comments, titles, errors) for a terminal and a file: control characters and every invisible one (bidi, zero-width, tags) are blanked. */

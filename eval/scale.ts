@@ -1,3 +1,4 @@
+import "./model-keys.js";
 import { gatewayKey, typesafeKey } from "./model-keys.js";
 import { mkdirSync, appendFileSync, writeFileSync } from "node:fs";
 import { GatewayJevClient } from "../src/backends/gateway.js";

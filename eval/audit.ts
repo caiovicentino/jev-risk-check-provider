@@ -1,3 +1,4 @@
+import "./model-keys.js";
 import { gatewayKey, typesafeKey } from "./model-keys.js";
 import { execSync } from "node:child_process";
 import { writeFileSync } from "node:fs";

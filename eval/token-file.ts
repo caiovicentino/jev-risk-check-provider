@@ -3,7 +3,12 @@
 // folder alone was not enough (2026-12-09 review): an empty read-only file or a dangling link
 // in the token's place let the pack be paid for, and the write then failed. A file that held
 // something else was moved aside before the purchase and stayed aside when nothing was bought.
-import { closeSync, openSync, readFileSync, renameSync, unlinkSync, writeSync } from "node:fs";
+//
+// A `<file>.new` that a run leaves behind (it was interrupted during the purchase, or a rename
+// failed after it) stops the next run before it buys anything, and is never removed here: it may
+// hold a token that was paid for, or belong to a run that is still buying. Move it to `<file>`
+// when it holds a token, delete it when it is empty (2026-12-10 review).
+import { closeSync, fsyncSync, lstatSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 
 export type TokenPlace = {
   /** After the purchase: the token is written to the reserved file, which then takes the token file's place. What that file held is kept beside it. */
@@ -12,13 +17,28 @@ export type TokenPlace = {
   drop(): void;
 };
 
+const isThere = (path: string): boolean => {
+  try {
+    lstatSync(path);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
 /**
  * Reserves `<file>.new` (mode 600), or throws: when it cannot be created, or one is left from a run
  * that could not finish. Nothing has been paid for yet.
  */
 export function reserveTokenFile(file: string): TokenPlace {
   const pending = `${file}.new`;
-  const fd = openSync(pending, "wx", 0o600);
+  let fd: number;
+  try {
+    fd = openSync(pending, "wx", 0o600);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+    throw new Error(`${pending} is left from a run that did not finish: move it to ${file} when it holds a token, delete it when it is empty`, { cause: err });
+  }
   let isOpen = true;
   const close = (): void => {
     if (!isOpen) return;
@@ -34,18 +54,53 @@ export function reserveTokenFile(file: string): TokenPlace {
   };
   return {
     keep(token) {
+      if (!isOpen) throw new Error(`${pending} was already kept or dropped`);
       try {
-        writeSync(fd, `${token}\n`);
+        writeFileSync(fd, `${token}\n`);
+        fsyncSync(fd);
       } finally {
         close();
       }
-      // From here the token is on disk: a rename that fails leaves it in `<file>.new`.
-      if (holdsSomething()) renameSync(file, `${file}.unread-${Date.now()}`);
-      renameSync(pending, file);
+      // From here the token is on disk: a rename that fails leaves it in `<file>.new`, and says so.
+      try {
+        if (holdsSomething()) {
+          let aside = `${file}.unread-${Date.now()}`;
+          for (let n = 1; isThere(aside); n++) aside = `${file}.unread-${Date.now()}-${n}`;
+          renameSync(file, aside);
+        }
+        renameSync(pending, file);
+      } catch (err) {
+        throw new Error(`the token was paid for and is in ${pending}, which could not take the place of ${file}: move it there by hand`, { cause: err });
+      }
     },
     drop() {
       close();
       unlinkSync(pending);
     },
   };
+}
+
+/**
+ * A purchase with its token's place. What `purchase` returns is kept when it is a token (any text); the place is
+ * given back when it returns "" or throws. A place that cannot be given back does not hide the purchase's error
+ * or stop the run: the next run finds `<file>.new` and says what to do with it.
+ */
+export async function keepWhatWasBought(place: TokenPlace | null, purchase: () => Promise<string>): Promise<string> {
+  const giveBack = (): void => {
+    try {
+      place?.drop();
+    } catch {
+      return;
+    }
+  };
+  let token: string;
+  try {
+    token = await purchase();
+  } catch (err) {
+    giveBack();
+    throw err;
+  }
+  if (token) place?.keep(token);
+  else giveBack();
+  return token;
 }

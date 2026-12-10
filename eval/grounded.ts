@@ -12,6 +12,7 @@
 //      the loop), and a deterministic scan of the Tranco top-N (no model calls)
 //
 //   npx tsx eval/grounded.ts [--tranco path/to/top-domains.txt] [--tranco-n 20000]
+import "./model-keys.js";
 import { gatewayKey, typesafeKey } from "./model-keys.js";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { EVAL_EVIDENCE_DIR } from "./harness.js";

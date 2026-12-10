@@ -8,6 +8,7 @@
 //   no_context       no context at all (what a wallet sends for a plain transfer)
 // and, for the agent-side gate use case, raw injected content as the agent saw it
 // (red-team mutation family). Output: detection per category × variant.
+import "./model-keys.js";
 import { gatewayKey, typesafeKey } from "./model-keys.js";
 import { writeFileSync, mkdirSync } from "node:fs";
 import { generateCorpus } from "./scale-cases.js";

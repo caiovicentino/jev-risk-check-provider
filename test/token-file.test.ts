@@ -3,10 +3,10 @@
 // (2026-12-09 review of eval/security-v5.ts).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { reserveTokenFile } from "../eval/token-file.js";
+import { keepWhatWasBought, reserveTokenFile, type TokenPlace } from "../eval/token-file.js";
 
 const TOKEN = `x402c_${"a".repeat(43)}`;
 
@@ -72,7 +72,127 @@ test("token file: with nowhere to save a token, it says so before anything is pa
   // A reserved file left by a run that could not finish may hold a token: it is not written over.
   inFolder((file) => {
     writeFileSync(`${file}.new`, `${TOKEN}\n`);
-    assert.throws(() => reserveTokenFile(file), /EEXIST/u);
+    assert.throws(() => reserveTokenFile(file), /credit-token\.new is left from a run that did not finish: move it to \S+credit-token when it holds a token, delete it when it is empty/u);
     assert.equal(readFileSync(`${file}.new`, "utf8"), `${TOKEN}\n`);
   });
+});
+
+test("token file: a token that could not take its place stays in the reserved file, and the error and the next run say so", () => {
+  inFolder((file, dir) => {
+    const place = reserveTokenFile(file);
+    chmodSync(dir, 0o500);
+    assert.throws(() => place.keep(TOKEN), /the token was paid for and is in \S+credit-token\.new, which could not take the place of \S+credit-token: move it there by hand/u);
+    assert.equal(readFileSync(`${file}.new`, "utf8"), `${TOKEN}\n`);
+    assert.equal(statSync(`${file}.new`).mode & 0o777, 0o600);
+    chmodSync(dir, 0o700);
+    assert.throws(() => reserveTokenFile(file), /is left from a run that did not finish/u);
+    assert.equal(readFileSync(`${file}.new`, "utf8"), `${TOKEN}\n`, "not written over, not removed");
+  });
+});
+
+test("token file: a place is used once, and two files moved aside in one millisecond are both kept", () => {
+  inFolder((file, dir) => {
+    const place = reserveTokenFile(file);
+    place.drop();
+    // Its file descriptor is closed: a write to that number would land in whatever was opened next.
+    const next = openSync(join(dir, "other"), "w");
+    try {
+      assert.throws(() => place.keep(TOKEN), /already kept or dropped/u);
+    } finally {
+      closeSync(next);
+    }
+    assert.deepEqual(readdirSync(dir), ["other"]);
+    assert.equal(readFileSync(join(dir, "other"), "utf8"), "");
+    const kept = reserveTokenFile(file);
+    kept.keep(TOKEN);
+    assert.throws(() => kept.keep("again"), /already kept or dropped/u);
+    assert.equal(readFileSync(file, "utf8"), `${TOKEN}\n`);
+  });
+  inFolder((file, dir) => {
+    const now = Date.now;
+    Date.now = () => 1_765_000_000_000;
+    try {
+      writeFileSync(file, "first\n");
+      reserveTokenFile(file).keep("second");
+      reserveTokenFile(file).keep(TOKEN);
+    } finally {
+      Date.now = now;
+    }
+    assert.equal(readFileSync(file, "utf8"), `${TOKEN}\n`);
+    assert.equal(readFileSync(join(dir, "credit-token.unread-1765000000000"), "utf8"), "first\n");
+    assert.equal(readFileSync(join(dir, "credit-token.unread-1765000000000-1"), "utf8"), "second\n");
+    assert.equal(readdirSync(dir).length, 3);
+  });
+});
+
+test("token file: what a purchase returns is kept when it is a token, and its place is given back when it is not or when it fails", async () => {
+  const fake = (dropFails = false): { place: TokenPlace; calls: string[] } => {
+    const calls: string[] = [];
+    return {
+      calls,
+      place: {
+        keep: (token) => void calls.push(`keep ${token}`),
+        drop: () => {
+          calls.push("drop");
+          if (dropFails) throw new Error("EACCES");
+        },
+      },
+    };
+  };
+  const bought = fake();
+  assert.equal(await keepWhatWasBought(bought.place, async () => TOKEN), TOKEN);
+  assert.deepEqual(bought.calls, [`keep ${TOKEN}`]);
+  // A token of another shape was paid for as well (2026-12-09 review).
+  const other = fake();
+  assert.equal(await keepWhatWasBought(other.place, async () => "tok_v2"), "tok_v2");
+  assert.deepEqual(other.calls, ["keep tok_v2"]);
+  const nothing = fake();
+  assert.equal(await keepWhatWasBought(nothing.place, async () => ""), "");
+  assert.deepEqual(nothing.calls, ["drop"]);
+  const failed = fake();
+  await assert.rejects(keepWhatWasBought(failed.place, async () => Promise.reject(new Error("the purchase failed"))), /the purchase failed/u);
+  assert.deepEqual(failed.calls, ["drop"]);
+  // A place that cannot be given back hides neither the purchase's error nor the rest of the run.
+  const stuck = fake(true);
+  await assert.rejects(keepWhatWasBought(stuck.place, async () => Promise.reject(new Error("the purchase failed"))), /the purchase failed/u);
+  assert.equal(await keepWhatWasBought(stuck.place, async () => ""), "");
+  assert.deepEqual(stuck.calls, ["drop", "drop"]);
+  // A keep that fails is not swallowed: the token was paid for.
+  const lost: TokenPlace = {
+    keep: () => {
+      throw new Error("move it there by hand");
+    },
+    drop: () => assert.fail("not dropped after a purchase"),
+  };
+  await assert.rejects(keepWhatWasBought(lost, async () => TOKEN), /move it there by hand/u);
+  // With a token to top up there is no place to take.
+  assert.equal(await keepWhatWasBought(null, async () => ""), "");
+});
+
+test("token file: eval/security-v5.ts buys a pack only with a place for its token, and prints no token", () => {
+  const source = readFileSync(new URL("../eval/security-v5.ts", import.meta.url), "utf8");
+  // An empty PROBE_CREDIT_TOKEN_FILE is not a path.
+  assert.match(source, /const tokenFile = process\.env\.PROBE_CREDIT_TOKEN_FILE \|\| `\$\{homedir\(\)\}\/\.config\/paysol\/x402check-credit-token`;/u);
+  // Nothing is bought while the file holds something that is not a credit token, or when its place cannot be reserved.
+  assert.match(
+    source,
+    /try \{\n\s*existing = existsSync\(tokenFile\) \? readFileSync\(tokenFile, "utf8"\)\.trim\(\) : "";\n\s*if \(payFetch && existing && !CREDIT_TOKEN\.test\(existing\)\) blocked = [^\n]*\n\s*else if \(payFetch && !existing\) place = reserveTokenFile\(tokenFile\);\n\s*\} catch \(err\) \{\n\s*blocked = /u,
+  );
+  assert.match(source, /const paidFor = blocked\n\s*\? ""\n\s*: await keepWhatWasBought\(place, async \(\) => \{\n\s*bought = await call\("POST", "\/v1\/credits", /u);
+  // What the purchase returns is the minted token whatever its shape: it was paid for (2026-12-09 review).
+  assert.ok(source.includes('        return (typeof bought.json?.token === "string" ? bearerToken(bought.json.token, "the minted token", () => undefined) : undefined) ?? "";\n      });\n'));
+  assert.match(source, /if \(blocked\) add\("credits_buy", false, blocked\);\n\s*else if /u);
+  assert.equal(source.match(/call\("POST", "\/v1\/credits"/gu)?.length, 1, "one place buys a pack");
+  assert.equal(source.match(/reserveTokenFile\(|\.keep\(|\.drop\(/gu)?.length, 1, "the place is kept or given back by keepWhatWasBought alone");
+  // A token is written into a header and into its hash, nowhere else.
+  const uses = source.match(/\$\{[^}]*\b(?:token|paidFor|probeToken|minted|existing)\b[^}]*\}/gu) ?? [];
+  assert.deepEqual(uses.sort(), ['${createHash("sha256").update(token || paidFor).digest("hex").slice(0, 12)}', "${probeToken}", "${probeToken}", "${token}"]);
+  assert.equal(source.match(/Bearer \$\{(?:probeToken|token)\}/gu)?.length, 3);
+  // A new use of a token changes these counts: check that it reaches no report line, then count it here.
+  const code = source
+    .split("\n")
+    .filter((line) => !line.trim().startsWith("//"))
+    .join("\n");
+  const count = (name: string): number => code.match(new RegExp(`\\b${name}\\b`, "gu"))?.length ?? 0;
+  assert.deepEqual({ existing: count("existing"), probeToken: count("probeToken"), paidFor: count("paidFor"), minted: count("minted"), token: count("token") }, { existing: 7, probeToken: 8, paidFor: 7, minted: 5, token: 19 });
 });

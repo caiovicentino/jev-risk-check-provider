@@ -107,7 +107,7 @@ test("the feeds workflow's last finished run: one that did not succeed fails, in
   const underWay = run("", "2026-12-08T12:09:10Z", "in_progress");
   assert.equal(feedsRunCheck([underWay, failed, before], Date.parse("2026-12-08T12:10:00Z")).level, "fail");
   assert.equal(feedsRunCheck([run("", "2026-12-08T12:09:10Z", "queued"), before], Date.parse("2026-12-07T12:10:00Z")).level, "ok");
-  assert.deepEqual(feedsRunCheck([underWay], 0), { id: "github.feeds", level: "fail", detail: "none of the last 1 run(s) has finished" });
+  assert.deepEqual(feedsRunCheck([underWay], 0), { id: "github.feeds", level: "fail", detail: "none of the last 1 run(s) has finished, or each that has was cancelled for a newer one" });
   assert.deepEqual(feedsRunCheck([], 0), { id: "github.feeds", level: "fail", detail: "no run" });
   // A date that cannot be read is not "ok", and text from GitHub is cleaned like any other.
   assert.equal(feedsRunCheck([run("success", "soon")], Date.parse("2026-12-08T12:10:00Z")).level, "warn");
@@ -119,6 +119,11 @@ test("the feeds workflow's last finished run: one that did not succeed fails, in
   assert.equal(feedsRunCheck([underWay, replaced, failed, before], Date.parse("2026-12-08T12:10:00Z")).level, "fail");
   assert.equal(feedsRunCheck([passed, replaced, before], Date.parse("2026-12-08T12:30:00Z")).level, "ok");
   assert.equal(feedsRunCheck([replaced, underWay, before], Date.parse("2026-12-08T12:30:00Z")).level, "fail", "a cancelled run with none newer under way");
+  // The rule's limit (2026-12-10 review): a run cancelled at its timeout is passed over too while a newer one is under way, and fails once none is.
+  const timedOut = { ...run("cancelled", "2026-12-07T16:58:21Z"), updatedAt: "2026-12-07T17:18:30Z" };
+  assert.equal(feedsRunCheck([underWay, timedOut, before], Date.parse("2026-12-07T12:10:00Z")).level, "ok");
+  assert.equal(feedsRunCheck([timedOut, before], Date.parse("2026-12-07T18:48:00Z")).level, "fail");
+  assert.equal(feedsRunCheck([underWay, replaced, timedOut], 0).detail, "none of the last 3 run(s) has finished, or each that has was cancelled for a newer one");
   // A run that was run again keeps its first date: its age is counted from when it last changed.
   assert.deepEqual(feedsRunCheck([{ ...before, updatedAt: "2026-12-08T12:09:10Z" }], Date.parse("2026-12-08T14:47:00Z")), { id: "github.feeds", level: "ok", detail: "2026-12-08T12:09:10Z completed/success (3 h ago)" });
 });
@@ -137,12 +142,31 @@ test("the watch's line for the feeds workflow: a failure, nothing for a run that
   assert.deepEqual(feedsWatch(failed, now), { warn: 'github.feeds — check could not run: Command failed: gh run list Get "https://api.github.com/": EOF [2KFAIL healthz' });
   assert.equal(errorText("a\nb"), "a b");
   assert.equal(errorText(new Error("x".repeat(300))).length, 200);
+  // What was thrown may have no text to give (2026-12-10 review): the line is still written.
+  const mute = new Error("x");
+  Object.defineProperty(mute, "message", {
+    get() {
+      throw new Error("no");
+    },
+  });
+  for (const thrown of [Object.create(null), mute]) {
+    assert.equal(errorText(thrown), "an error that has no text");
+    assert.deepEqual(
+      feedsWatch(() => {
+        throw thrown;
+      }, now),
+      { warn: "github.feeds — check could not run: an error that has no text" },
+    );
+  }
   // Both runs read the last five runs through it, and no report line carries an error as it came.
   const source = readFileSync(new URL("../scripts/daily-check.ts", import.meta.url), "utf8");
   assert.match(source, /"--limit", "5", "--json", "conclusion,status,createdAt,updatedAt"/u);
   assert.match(source, /const feeds = feedsWatch\(feedsRuns, Date\.now\(\)\);\n\s*if \(feeds\.fail\) failing\.push\(feeds\.fail\);\n\s*if \(feeds\.warn\) console\.log\(`WARN {2}\$\{feeds\.warn\}`\);/u);
   assert.match(source, /await guard\("github\.feeds", async \(\) => \{\n\s*checks\.push\(feedsRunCheck\(feedsRuns\(\), Date\.now\(\)\)\);/u);
   assert.equal(source.match(/err instanceof Error \? err\.message : err/gu)?.length, 1, "errors reach a report line through errorText");
+  // Every place that writes a caught error into text does it through errorText, whatever the spelling (2026-12-10 review).
+  const written = [...(source.match(/\$\{[^}]*\berr\b[^}]*\}/gu) ?? []), ...(source.match(/String\([^)]*\berr\b[^)]*\)/gu) ?? [])];
+  assert.deepEqual(written, [...new Array(5).fill("${errorText(err)}"), "String(err instanceof Error ? err.message : err)"]);
 });
 
 test("text from others reaches the report without control or bidi characters", async () => {

@@ -1,3 +1,4 @@
+import "./model-keys.js";
 import { gatewayKey, typesafeKey } from "./model-keys.js";
 import { generateText } from "ai";
 import { writeFileSync } from "node:fs";
