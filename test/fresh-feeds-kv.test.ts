@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { awaitColdStart, loadOfacFromKv, maybeRefreshFeeds, METAMASK_KV_KEY, OFAC_KV_KEY, refreshFeeds } from "../deploy/fresh-feeds.js";
 import { sanctionsListMeta, screenSubject } from "../src/sanctions.js";
 import { parseSubject } from "../src/address.js";
-import { EMBEDDED, hangingFetch, memoryKv, NEW_SANCTIONED, OFAC_NEXT, release, TEST_PUBLIC_KEY } from "./fixtures/feeds-release.js";
+import { EMBEDDED, hangingFetch, memoryKv, NEW_SANCTIONED, OFAC_NEXT, release, RELEASE_GENERATED_AT, TEST_PUBLIC_KEY } from "./fixtures/feeds-release.js";
 
 const subject = parseSubject(NEW_SANCTIONED)!;
 
@@ -46,7 +46,7 @@ test("the network refresh writes a release to KV once, and never over a newer on
   const r = release(later);
   const kv = memoryKv();
   let ofacSteps = 0;
-  await refreshFeeds("https://feeds.example/", EMBEDDED, r.fetchImpl, TEST_PUBLIC_KEY, { kv, kvDate: async () => OFAC_NEXT, onOfac: () => ofacSteps++ });
+  await refreshFeeds("https://feeds.example/", EMBEDDED, r.fetchImpl, TEST_PUBLIC_KEY, { kv, kvRelease: async () => ({ publish_date: OFAC_NEXT, released_at: RELEASE_GENERATED_AT }), onOfac: () => ofacSteps++ });
   // The newer MetaMask list is kept too (v0.6.10, test/fresh-feeds-metamask-kv.test.ts).
   assert.deepEqual(kv.puts, [OFAC_KV_KEY, METAMASK_KV_KEY]);
   assert.equal(ofacSteps, 1);
@@ -55,7 +55,7 @@ test("the network refresh writes a release to KV once, and never over a newer on
   // KV holds this release, or a newer one: no write, and no OFAC download either.
   for (const held of [later, "2099-01-01"]) {
     const again = release(later);
-    await refreshFeeds("https://feeds.example/", EMBEDDED, again.fetchImpl, TEST_PUBLIC_KEY, { kv, kvDate: async () => held });
+    await refreshFeeds("https://feeds.example/", EMBEDDED, again.fetchImpl, TEST_PUBLIC_KEY, { kv, kvRelease: async () => ({ publish_date: held, released_at: RELEASE_GENERATED_AT }) });
     assert.deepEqual(kv.puts, [OFAC_KV_KEY, METAMASK_KV_KEY], `held ${held}`);
     assert.ok(!again.fetched.includes("ofac-sdn.json"));
   }

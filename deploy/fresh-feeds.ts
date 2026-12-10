@@ -3,7 +3,8 @@
 // branch (scripts/publish-feeds.ts) with an Ed25519-signed manifest. The Worker checks
 // at most hourly and only swaps in data that:
 //   - carries a valid signature from the pinned publisher key (FEEDS_PUBLIC_KEY),
-//   - is newer than what it has, with a sane date (not in the future),
+//   - is newer than what it has, with a sane date (not in the future); of two OFAC releases with
+//     one date, the one signed later is the newer (`ofacAhead`, since 0.6.33),
 //   - matches the manifest (SHA-256 of every file, exact entry counts),
 //   - has not shrunk sharply against the list currently in use.
 // Anything else keeps the current list (at worst, the snapshot embedded at deploy).
@@ -65,7 +66,7 @@ let ofacReady: Promise<void> | null = null;
 let ofacCurrent = false;
 let markOfacReady: (() => void) | null = null;
 /** The release KV holds, once read (null: none). */
-let kvRead: Promise<string | null> | null = null;
+let kvRead: Promise<OfacRelease | null> | null = null;
 /** The MetaMask list KV holds, once read and applied (null: none), and whether that read is over. */
 let metamaskKvRead: Promise<string | null> | null = null;
 let metamaskSettled = false;
@@ -109,11 +110,50 @@ export async function verifyManifest(manifest: ArrayBuffer, signature: string, p
   }
 }
 
+/** How far ahead of the clock a release's date or signing time may be. */
+const MAX_AHEAD_MS = 24 * 60 * 60 * 1000;
+
 /** A YYYY-MM-DD date that is not later than tomorrow (UTC). */
 export function saneDate(d: unknown, now = Date.now()): d is string {
   if (typeof d !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(d)) return false;
   const t = Date.parse(`${d}T00:00:00Z`);
-  return Number.isFinite(t) && t <= now + 24 * 60 * 60 * 1000;
+  return Number.isFinite(t) && t <= now + MAX_AHEAD_MS;
+}
+
+/** An OFAC list as a release: its date, its SDN.XML digest when known, and when its manifest was signed, when known. */
+export type OfacRelease = { publish_date: string; digest?: string | undefined; released_at?: string | undefined };
+
+/** A manifest's `generated_at` as a time: a UTC timestamp, not later than `latest`. Null for anything else. */
+function releaseTime(at: unknown, latest = Number.POSITIVE_INFINITY): number | null {
+  if (typeof at !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/.test(at)) return null;
+  const t = Date.parse(at);
+  return Number.isFinite(t) && t <= latest ? t : null;
+}
+
+/**
+ * Whether a release moves the OFAC list forward from another: the list in use, or the release KV
+ * holds. A later date does. Before 0.6.33 nothing else did, so a second publication on one date
+ * was ignored by every Worker until OFAC's next date (2026-12-08 review). On the same date:
+ *   - the same SDN.XML digest is the same list (each day's manifest is new; the list is not), and
+ *     a release that does not name its SDN.XML cannot be told from it: neither is ahead;
+ *   - otherwise the release signed later is ahead, by its manifest's `generated_at`, which the
+ *     signature covers: an earlier release of that date, replayed or served stale, is not;
+ *   - a release whose signing time cannot be read, or lies more than a day ahead of the clock, is
+ *     never ahead, and one compared with a list whose signing time is not known (a snapshot rebuilt
+ *     from SDN.XML alone, which scripts/deploy.sh does not deploy on the published date) is.
+ *
+ * Known limit: the same list published again keeps its first signing time. Should OFAC publish a
+ * list, another, and the first again on one date, an isolate that saw only the first and the third
+ * still takes a stale copy of the second until its next refresh.
+ */
+export function ofacAhead(next: OfacRelease, have: OfacRelease, now = Date.now()): boolean {
+  if (next.publish_date !== have.publish_date) return next.publish_date > have.publish_date;
+  if (!next.digest || next.digest === have.digest) return false;
+  const at = releaseTime(next.released_at, now + MAX_AHEAD_MS);
+  if (at === null) return false;
+  // The other one's time was within the bound when it was taken: it is read as it is.
+  const had = releaseTime(have.released_at);
+  return had === null || at > had;
 }
 
 async function get(base: string, name: string, fetchImpl: typeof fetch): Promise<ArrayBuffer> {
@@ -128,8 +168,13 @@ async function get(base: string, name: string, fetchImpl: typeof fetch): Promise
   return res.arrayBuffer();
 }
 
+/** A signed manifest's OFAC entry as a release, before its snapshot is read. */
+function manifestRelease(manifest: Manifest, of: NonNullable<Manifest["ofac"]>): OfacRelease {
+  return { publish_date: of.publish_date, digest: artifactDigest(of.xml_sha256), released_at: manifest.generated_at };
+}
+
 /** A published OFAC snapshot checked against its signed manifest entry: what setSanctionsList takes. */
-async function verifiedOfac(of: NonNullable<Manifest["ofac"]>, json: ArrayBuffer, embedded: Baseline): Promise<{ rows: SanctionsRow[]; meta: { source: string; publish_date: string; digest?: string } }> {
+async function verifiedOfac(of: NonNullable<Manifest["ofac"]>, json: ArrayBuffer, embedded: Baseline, generatedAt: unknown): Promise<{ rows: SanctionsRow[]; meta: { source: string; publish_date: string; digest?: string; released_at?: string } }> {
   if ((await sha256Hex(json)) !== of.json_sha256) throw new Error("ofac: checksum mismatch");
   const parsed = JSON.parse(new TextDecoder().decode(json)) as { meta?: { source?: unknown; sha256?: unknown }; rows?: unknown };
   const rows = Array.isArray(parsed.rows) ? parsed.rows : [];
@@ -141,15 +186,15 @@ async function verifiedOfac(of: NonNullable<Manifest["ofac"]>, json: ArrayBuffer
   const fromSnapshot = artifactDigest(parsed.meta?.sha256);
   if (fromManifest && fromSnapshot && fromManifest !== fromSnapshot) throw new Error("ofac: source digest mismatch");
   const digest = fromManifest ?? fromSnapshot;
-  return { rows: rows as SanctionsRow[], meta: { source: typeof parsed.meta?.source === "string" ? parsed.meta.source : "OFAC SDN", publish_date: of.publish_date, ...(digest ? { digest } : {}) } };
+  return { rows: rows as SanctionsRow[], meta: { source: typeof parsed.meta?.source === "string" ? parsed.meta.source : "OFAC SDN", publish_date: of.publish_date, ...(digest ? { digest } : {}), ...(typeof generatedAt === "string" ? { released_at: generatedAt } : {}) } };
 }
 
 /**
  * The last verified OFAC release kept in KV, verified again (signature with the pinned key,
- * checksum, rows) and applied when newer than the list in use. Returns the release date KV
- * holds, or null when it holds none. Exported for tests.
+ * checksum, rows) and applied when ahead of the list in use. Returns the release KV holds, or
+ * null when it holds none. Exported for tests.
  */
-export async function loadOfacFromKv(kv: FeedsKv, embedded: Baseline, publicKey = FEEDS_PUBLIC_KEY): Promise<string | null> {
+export async function loadOfacFromKv(kv: FeedsKv, embedded: Baseline, publicKey = FEEDS_PUBLIC_KEY): Promise<OfacRelease | null> {
   const raw = await kv.get(OFAC_KV_KEY);
   if (!raw) return null;
   const bundle = JSON.parse(raw) as Partial<OfacBundle>;
@@ -158,11 +203,13 @@ export async function loadOfacFromKv(kv: FeedsKv, embedded: Baseline, publicKey 
   const manifest = JSON.parse(bundle.manifest) as Manifest;
   const of = manifest.ofac;
   if (manifest.format !== 1 || !of || !saneDate(of.publish_date)) throw new Error("kv ofac: no plausible release");
-  if (of.publish_date > sanctionsListMeta().publish_date) {
-    const verified = await verifiedOfac(of, new TextEncoder().encode(bundle.ofac).buffer, embedded);
-    setSanctionsList(verified.rows, verified.meta);
+  const held = manifestRelease(manifest, of);
+  if (ofacAhead(held, sanctionsListMeta())) {
+    const verified = await verifiedOfac(of, new TextEncoder().encode(bundle.ofac).buffer, embedded, manifest.generated_at);
+    // The network refresh may have applied a release meanwhile: the list never steps back.
+    if (ofacAhead(verified.meta, sanctionsListMeta())) setSanctionsList(verified.rows, verified.meta);
   }
-  return of.publish_date;
+  return held;
 }
 
 /** A published MetaMask list checked against its signed manifest entry and the list in use. */
@@ -203,7 +250,7 @@ export type RefreshOptions = {
   /** Where the last verified OFAC release is kept for new isolates. */
   kv?: FeedsKv | undefined;
   /** The release KV holds (null: none), once this isolate has read it. */
-  kvDate?: (() => Promise<string | null>) | undefined;
+  kvRelease?: (() => Promise<OfacRelease | null>) | undefined;
   /** Called once the OFAC step is over, whatever its outcome. */
   onOfac?: (() => void) | undefined;
   /** The MetaMask list KV holds (null: none), once this isolate has read it. */
@@ -234,18 +281,20 @@ export async function refreshFeeds(base: string, embedded: Baseline, fetchImpl: 
   const of = manifest.ofac;
   try {
     if (of && saneDate(of.publish_date)) {
-      const newer = of.publish_date > sanctionsListMeta().publish_date;
-      // KV is written once per release, and only forward: when it holds nothing or an older release
-      // (a stale CDN copy of the manifest never overwrites a newer one).
-      const held = opts.kv ? await (opts.kvDate?.() ?? Promise.resolve(null)) : null;
-      const kvBehind = !!opts.kv && (held === null || of.publish_date > held);
-      if (newer || kvBehind) {
+      const next = manifestRelease(manifest, of);
+      // KV is written once per release, and only forward: when it holds nothing or a release this
+      // one is ahead of (a stale CDN copy of the manifest never overwrites a newer one).
+      const held = opts.kv ? await (opts.kvRelease?.() ?? Promise.resolve(null)) : null;
+      const kvBehind = !!opts.kv && (held === null || ofacAhead(next, held));
+      // After the KV read, which may have applied a release: what it applied is what this one is compared with.
+      if (ofacAhead(next, sanctionsListMeta()) || kvBehind) {
         const json = await get(base, "ofac-sdn.json", fetchImpl);
-        const verified = await verifiedOfac(of, json, embedded);
-        if (newer) setSanctionsList(verified.rows, verified.meta);
+        const verified = await verifiedOfac(of, json, embedded, manifest.generated_at);
+        // Again, with nothing awaited before the swap: the list never steps back.
+        if (ofacAhead(verified.meta, sanctionsListMeta())) setSanctionsList(verified.rows, verified.meta);
         if (kvBehind && opts.kv) {
           await opts.kv.put(OFAC_KV_KEY, JSON.stringify({ manifest: manifestText, sig: sigText, ofac: new TextDecoder().decode(json) } satisfies OfacBundle));
-          kvRead = Promise.resolve(of.publish_date);
+          kvRead = Promise.resolve(next);
         }
       }
     } else if (of) errors.push("ofac: implausible date");
@@ -304,9 +353,9 @@ export function maybeRefreshFeeds(env: WorkerEnv, ctx: ExecutionContext | undefi
     });
     kvRead = kv
       ? loadOfacFromKv(kv, embedded, inject.publicKey).then(
-          (date) => {
-            if (date) markOfacReady?.();
-            return date;
+          (held) => {
+            if (held) markOfacReady?.();
+            return held;
           },
           (err: unknown) => {
             console.error(`feeds: the OFAC release in KV was not used (${String(err instanceof Error ? err.message : err).slice(0, 120)})`);
@@ -331,7 +380,7 @@ export function maybeRefreshFeeds(env: WorkerEnv, ctx: ExecutionContext | undefi
   const now = Date.now();
   if (now - lastAttempt < (lastOk ? OK_INTERVAL_MS : RETRY_INTERVAL_MS)) return Promise.resolve();
   lastAttempt = now;
-  const run = refreshFeeds(base, embedded, inject.fetchImpl, inject.publicKey, { kv, kvDate: () => kvRead ?? Promise.resolve(null), onOfac: () => markOfacReady?.(), metamaskKvDate: () => metamaskKvRead ?? Promise.resolve(null) }).then(
+  const run = refreshFeeds(base, embedded, inject.fetchImpl, inject.publicKey, { kv, kvRelease: () => kvRead ?? Promise.resolve(null), onOfac: () => markOfacReady?.(), metamaskKvDate: () => metamaskKvRead ?? Promise.resolve(null) }).then(
     () => {
       lastOk = true;
     },

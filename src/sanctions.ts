@@ -1,4 +1,5 @@
 import { OFAC_SDN_ADDRESSES, OFAC_SDN_META } from "./data/ofac-sdn.js";
+import { OFAC_RELEASE } from "./data/ofac-release.js";
 import { parseSubject, type Subject } from "./address.js";
 import { hash20Of } from "./address-codec.js";
 
@@ -20,7 +21,8 @@ export type SanctionsEvidence = {
 
 type Entry = { address: string; ticker: string; name: string };
 export type SanctionsRow = readonly [string, string, number, string];
-export type SanctionsListMeta = { source: string; publish_date: string; addresses: number; origin: "embedded" | "refreshed"; digest?: string };
+/** `released_at`: when the feeds release the list came from was signed (its manifest's `generated_at`); it orders two releases of one OFAC date. */
+export type SanctionsListMeta = { source: string; publish_date: string; addresses: number; origin: "embedded" | "refreshed"; digest?: string; released_at?: string };
 
 /** "sha256:<hex>" for a 64-hex digest of the source artifact; undefined for anything else (never invented). */
 export function artifactDigest(hex: unknown): string | undefined {
@@ -30,8 +32,22 @@ export function artifactDigest(hex: unknown): string | undefined {
 type List = { meta: SanctionsListMeta; rows: ReadonlyArray<SanctionsRow>; exact?: Map<string, Entry>; byHash?: Map<string, Entry> };
 
 const EMBEDDED_DIGEST = artifactDigest((OFAC_SDN_META as { sha256?: unknown }).sha256);
+/**
+ * When the release the embedded snapshot was synced from was signed (scripts/sync-embedded-feeds.ts), while
+ * src/data/ofac-release.ts still describes that snapshot: one rebuilt from SDN.XML alone has no such time.
+ */
+export function embeddedReleasedAt(meta: { publish_date: string; sha256?: unknown }, release: { publish_date: string; xml_sha256: string; generated_at: string }): string | undefined {
+  return release.generated_at !== "" && release.publish_date === meta.publish_date && release.xml_sha256 === meta.sha256 ? release.generated_at : undefined;
+}
+const EMBEDDED_RELEASED_AT = embeddedReleasedAt(OFAC_SDN_META, OFAC_RELEASE);
+/** The embedded snapshot as a release: what a published one is compared with (deploy/fresh-feeds.ts, scripts/sync-embedded-feeds.ts). */
+export const EMBEDDED_OFAC_RELEASE: { publish_date: string; digest?: string; released_at?: string } = {
+  publish_date: OFAC_SDN_META.publish_date,
+  ...(EMBEDDED_DIGEST ? { digest: EMBEDDED_DIGEST } : {}),
+  ...(EMBEDDED_RELEASED_AT ? { released_at: EMBEDDED_RELEASED_AT } : {}),
+};
 let current: List = {
-  meta: { source: OFAC_SDN_META.source, publish_date: OFAC_SDN_META.publish_date, addresses: OFAC_SDN_META.addresses, origin: "embedded", ...(EMBEDDED_DIGEST ? { digest: EMBEDDED_DIGEST } : {}) },
+  meta: { source: OFAC_SDN_META.source, addresses: OFAC_SDN_META.addresses, origin: "embedded", ...EMBEDDED_OFAC_RELEASE },
   rows: OFAC_SDN_ADDRESSES,
 };
 

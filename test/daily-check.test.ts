@@ -60,6 +60,43 @@ test("kit watch: a new hole or a moved unbroken_since warns; a big hole, an hour
   assert.equal(level(statusChecks(status({ chains: chains({ gaps: 5000 }) }), null), "kit_watch.ethereum"), "ok");
 });
 
+test("the OFAC list served: an earlier date than the published one warns, and so does another list of the same date", async () => {
+  const { ofacBehind } = await import("../scripts/daily-check.js");
+  const digest = (c: string) => `sha256:${c.repeat(64)}`;
+  const served = (as_of: string, d?: string) => {
+    const s = status();
+    s.data.ofac_sdn = { as_of, age_days: 1, origin: "refreshed", ...(d ? { digest: d } : {}) };
+    return s;
+  };
+  const published = { ofac: "2026-10-14", ofacDigest: digest("a") };
+  const ofac = (s: Status) => statusChecks(s, prev, published).find((c) => c.id === "feeds.ofac");
+  assert.deepEqual(ofac(served("2026-10-14", digest("a"))), { id: "feeds.ofac", level: "ok", detail: "served 2026-10-14 (refreshed), published 2026-10-14" });
+  assert.deepEqual(ofac(served("2026-10-12", digest("b"))), { id: "feeds.ofac", level: "warn", detail: "served 2026-10-12 (refreshed), published 2026-10-14" });
+  // OFAC published twice on one date and the isolate serves the first list (before 0.6.33 every Worker did).
+  assert.deepEqual(ofac(served("2026-10-14", digest("b"))), { id: "feeds.ofac", level: "warn", detail: "served 2026-10-14 (refreshed), published 2026-10-14: the same date, another list" });
+  // A Worker that does not say which list it serves (before 0.6.33), or a manifest without the digest: the date alone.
+  assert.equal(ofac(served("2026-10-14"))?.level, "ok");
+  assert.equal(ofacBehind(served("2026-10-14", digest("b")).data.ofac_sdn, { ofac: "2026-10-14" }), false);
+  assert.equal(ofacBehind(served("2026-10-15", digest("b")).data.ofac_sdn, published), false, "a list dated after the published one");
+  assert.equal(ofacBehind(served("2026-10-12").data.ofac_sdn, {}), false);
+  assert.equal(ofacBehind(served("2026-10-12").data.ofac_sdn, undefined), false);
+  // What is published is read from the manifest, and the digest is taken only when it is one.
+  const { publishedFrom, fresherOfac } = await import("../scripts/daily-check.js");
+  assert.deepEqual(publishedFrom({ metamask: { as_of: "2026-10-15" }, ofac: { publish_date: "2026-10-14", xml_sha256: "a".repeat(64) } }), { metamask: "2026-10-15", ofac: "2026-10-14", ofacDigest: digest("a") });
+  for (const xml_sha256 of [undefined, 7, "A".repeat(64), "a".repeat(63), `sha256:${"a".repeat(64)}`]) assert.deepEqual(publishedFrom({ ofac: { publish_date: "2026-10-14", xml_sha256 } }), { ofac: "2026-10-14" }, String(xml_sha256));
+  assert.deepEqual(publishedFrom(null), {});
+  // A list behind is looked at again on more isolates, and the one that is not behind is the one reported.
+  const list = (as_of: string, d: string) => served(as_of, d).data.ofac_sdn;
+  assert.equal(fresherOfac(list("2026-10-12", digest("z")), list("2026-10-14", digest("a")), published).as_of, "2026-10-14");
+  assert.equal(fresherOfac(list("2026-10-14", digest("b")), list("2026-10-14", digest("a")), published).digest, digest("a"), "the published list of the same date");
+  assert.equal(fresherOfac(list("2026-10-14", digest("a")), list("2026-10-14", digest("b")), published).digest, digest("a"), "never back to the other list");
+  assert.equal(fresherOfac(list("2026-10-14", digest("a")), list("2026-10-12", digest("z")), published).as_of, "2026-10-14");
+  const source = readFileSync(new URL("../scripts/daily-check.ts", import.meta.url), "utf8");
+  assert.match(source, /published = publishedFrom\(parse<Parameters<typeof publishedFrom>\[0\]>\(\(await http\(`https:\/\/raw\.githubusercontent\.com\/\$\{REPO\}\/feeds\/manifest\.json`\)\)\.text\)\);/u);
+  assert.match(source, /const behind = \(s: Status\) => .* \|\| ofacBehind\(s\.data\.ofac_sdn, published\);/u);
+  assert.match(source, /if \(again\) status\.data\.ofac_sdn = fresherOfac\(status\.data\.ofac_sdn, again\.data\.ofac_sdn, published\);/u);
+});
+
 test("feeds and canary: an isolate days behind the published MetaMask list warns; a failed canary fails", () => {
   const s = status();
   s.data.metamask_phishing = { as_of: "2026-09-29", age_days: 16, origin: "embedded" };

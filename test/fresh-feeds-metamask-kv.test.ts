@@ -5,7 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { awaitColdStart, freshFeeds, loadMetamaskFromKv, maybeRefreshFeeds, METAMASK_KV_KEY, OFAC_KV_KEY, refreshFeeds } from "../deploy/fresh-feeds.js";
-import { EMBEDDED, hangingFetch, memoryKv, OFAC_NEXT, release, TEST_PUBLIC_KEY } from "./fixtures/feeds-release.js";
+import { EMBEDDED, hangingFetch, memoryKv, OFAC_NEXT, release, RELEASE_GENERATED_AT, TEST_PUBLIC_KEY } from "./fixtures/feeds-release.js";
 
 const bundle = (r: ReturnType<typeof release>, over: Partial<{ manifest: string; sig: string; bin: string; json: string }> = {}) => JSON.stringify({ manifest: r.manifest, sig: r.sig, bin: Buffer.from(r.bin).toString("base64"), json: r.mmJson, ...over });
 
@@ -41,7 +41,7 @@ test("a new isolate checks domains against the KV list after one read, without w
 test("the network refresh keeps a newer list in KV once, readable as published, and never over a newer one", async () => {
   const r = release(OFAC_NEXT, "2026-01-03");
   const kv = memoryKv();
-  await refreshFeeds("https://feeds.example/", EMBEDDED, r.fetchImpl, TEST_PUBLIC_KEY, { kv, kvDate: async () => OFAC_NEXT, metamaskKvDate: async () => "2026-01-02" });
+  await refreshFeeds("https://feeds.example/", EMBEDDED, r.fetchImpl, TEST_PUBLIC_KEY, { kv, kvRelease: async () => ({ publish_date: OFAC_NEXT, released_at: RELEASE_GENERATED_AT }), metamaskKvDate: async () => "2026-01-02" });
   assert.deepEqual(kv.puts, [METAMASK_KV_KEY]);
   assert.deepEqual([freshFeeds().metamask?.as_of, freshFeeds().metamask?.origin], ["2026-01-03", "network"]);
   // The bundle holds the published bytes: the manifest's checksums match what a new isolate decodes.
@@ -54,7 +54,7 @@ test("the network refresh keeps a newer list in KV once, readable as published, 
   for (const held of ["2026-01-03", "2099-01-01"]) {
     const again = release(OFAC_NEXT, "2026-01-04");
     const before = kv.puts.length;
-    await refreshFeeds("https://feeds.example/", EMBEDDED, again.fetchImpl, TEST_PUBLIC_KEY, { kv, kvDate: async () => OFAC_NEXT, metamaskKvDate: async () => (held === "2026-01-03" ? "2026-01-04" : held) });
+    await refreshFeeds("https://feeds.example/", EMBEDDED, again.fetchImpl, TEST_PUBLIC_KEY, { kv, kvRelease: async () => ({ publish_date: OFAC_NEXT, released_at: RELEASE_GENERATED_AT }), metamaskKvDate: async () => (held === "2026-01-03" ? "2026-01-04" : held) });
     assert.equal(kv.puts.length, before, `held ${held}`);
   }
 });

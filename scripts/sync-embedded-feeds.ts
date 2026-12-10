@@ -4,6 +4,9 @@
 // ofac-sdn.json, its entry count and the SDN.XML digest. Until its first refresh lands, a new
 // isolate screens against the embedded list, so a release syncs it first (AGENTS.md §3.3) and
 // scripts/deploy.sh refuses to deploy an embedded snapshot older than the published release.
+// "Older" is the Worker's own rule (`ofacAhead`, deploy/fresh-feeds.ts): an earlier date, or the
+// same date with another list that was signed later. src/data/ofac-release.ts records which
+// release the snapshot came from, so the Worker can order it against one of the same date.
 //
 //   npx tsx scripts/sync-embedded-feeds.ts           # rewrite src/data/ofac-sdn.ts when the published release is newer
 //   npx tsx scripts/sync-embedded-feeds.ts --check   # exit 1 when the embedded snapshot is older; 2 when it cannot tell
@@ -13,26 +16,67 @@
 import { createHash } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-import { FEEDS_PUBLIC_KEY, saneDate, verifyManifest } from "../deploy/fresh-feeds.js";
-import { OFAC_SDN_META } from "../src/data/ofac-sdn.js";
+import { FEEDS_PUBLIC_KEY, ofacAhead, saneDate, verifyManifest, type OfacRelease } from "../deploy/fresh-feeds.js";
+import { artifactDigest, EMBEDDED_OFAC_RELEASE } from "../src/sanctions.js";
 import { bearerToken } from "./bearer.js";
 import { OFAC_MODULE, renderOfacModule, type OfacMeta, type OfacRow } from "./update-ofac.js";
 
 const REPO = "caiovicentino/jev-risk-check-provider";
 
-/** The embedded snapshot against the published release (YYYY-MM-DD dates compare as strings). */
-export function embeddedStatus(embedded: string, published: string): "current" | "stale" | "ahead" {
-  return embedded === published ? "current" : embedded < published ? "stale" : "ahead";
+export const OFAC_RELEASE_MODULE = new URL("../src/data/ofac-release.ts", import.meta.url);
+
+/** The embedded snapshot against the published release, by the Worker's rule for which release is ahead. */
+export function embeddedStatus(embedded: OfacRelease, published: OfacRelease, now = Date.now()): "current" | "stale" | "ahead" {
+  if (ofacAhead(published, embedded, now)) return "stale";
+  return embedded.publish_date > published.publish_date ? "ahead" : "current";
 }
 
-type PublishedManifest = { ofac?: { publish_date?: unknown; addresses?: unknown; json_sha256?: unknown; xml_sha256?: unknown } };
+export type SyncPlan = { action: "nothing" | "record" | "rewrite"; passes: boolean; why: string };
+
+/**
+ * What the sync does about the published release, whether `--check` passes, and why (pure). A
+ * snapshot that is the published list with no release recorded for it does not pass: the Worker
+ * could not order it against an earlier release of its date in KV, and would take that one
+ * (2026-12-10 review). One rebuilt from SDN.XML ahead of the published date records none, and passes.
+ */
+export function syncPlan(embedded: OfacRelease, published: OfacRelease, now = Date.now()): SyncPlan {
+  const status = embeddedStatus(embedded, published, now);
+  const sameDate = embedded.publish_date === published.publish_date;
+  if (status === "stale") {
+    const why = !sameDate ? `older than the published release (${published.publish_date})` : embedded.released_at ? "not the published release: another list of the same date was signed later" : "not the published release: it is another list of the same date, and records no release to order the two by";
+    return { action: "rewrite", passes: false, why };
+  }
+  if (status === "ahead") return { action: "nothing", passes: true, why: `newer than the published release (${published.publish_date})` };
+  const sameList = !!published.digest && published.digest === embedded.digest;
+  if (sameList && !embedded.released_at && published.released_at) return { action: "record", passes: false, why: "the published list, with no release recorded for it" };
+  return { action: "nothing", passes: true, why: sameList ? "the published release" : published.digest ? "ahead of the published release (an earlier release of the same date)" : "of the published date (the published release does not name its SDN.XML)" };
+}
+
+type PublishedManifest = { generated_at?: unknown; ofac?: { publish_date?: unknown; addresses?: unknown; json_sha256?: unknown; xml_sha256?: unknown } };
+
+/** The published manifest's OFAC release (its date, SDN.XML digest and signing time), once its signature verifies. */
+export async function publishedOfac(manifest: Uint8Array, signature: string, publicKey = FEEDS_PUBLIC_KEY): Promise<OfacRelease & { xml_sha256?: string }> {
+  if (!(await verifyManifest(manifest.slice().buffer, signature, publicKey))) throw new Error("manifest: signature invalid");
+  const parsed = JSON.parse(new TextDecoder().decode(manifest)) as PublishedManifest;
+  const date = parsed.ofac?.publish_date;
+  if (!saneDate(date)) throw new Error("manifest: no plausible OFAC release date");
+  const digest = artifactDigest(parsed.ofac?.xml_sha256);
+  return { publish_date: date, ...(digest ? { digest, xml_sha256: digest.slice("sha256:".length) } : {}), ...(typeof parsed.generated_at === "string" ? { released_at: parsed.generated_at } : {}) };
+}
 
 /** The published manifest's OFAC release date, once its signature verifies. */
 export async function publishedOfacDate(manifest: Uint8Array, signature: string, publicKey = FEEDS_PUBLIC_KEY): Promise<string> {
-  if (!(await verifyManifest(manifest.slice().buffer, signature, publicKey))) throw new Error("manifest: signature invalid");
-  const date = (JSON.parse(new TextDecoder().decode(manifest)) as PublishedManifest).ofac?.publish_date;
-  if (!saneDate(date)) throw new Error("manifest: no plausible OFAC release date");
-  return date;
+  return (await publishedOfac(manifest, signature, publicKey)).publish_date;
+}
+
+/** src/data/ofac-release.ts for a snapshot synced from this release. */
+export function renderOfacRelease(release: { publish_date: string; xml_sha256: string; generated_at: string }): string {
+  return [
+    "// GENERATED by scripts/sync-embedded-feeds.ts from the published feeds release — do not edit by hand.",
+    "// The release src/data/ofac-sdn.ts was last synced from: its OFAC date, its SDN.XML digest and when its manifest was signed.",
+    `export const OFAC_RELEASE = ${JSON.stringify({ publish_date: release.publish_date, xml_sha256: release.xml_sha256, generated_at: release.generated_at })} as const;`,
+    "",
+  ].join("\n");
 }
 
 /**
@@ -68,31 +112,40 @@ async function main(): Promise<void> {
   const check = process.argv.includes("--check");
   let manifest: Uint8Array;
   let signature: string;
-  let published: string;
+  let release: Awaited<ReturnType<typeof publishedOfac>>;
   try {
     [manifest, signature] = await Promise.all([fetchFeed("manifest.json"), fetchFeed("manifest.sig").then((b) => new TextDecoder().decode(b))]);
-    published = await publishedOfacDate(manifest, signature);
+    release = await publishedOfac(manifest, signature);
   } catch (err) {
     console.error(`sync-embedded-feeds: the published release could not be read or verified (${String(err instanceof Error ? err.message : err)})`);
     process.exit(2);
   }
-  const embedded = OFAC_SDN_META.publish_date;
-  const status = embeddedStatus(embedded, published);
+  const published = release.publish_date;
+  const embedded = EMBEDDED_OFAC_RELEASE.publish_date;
+  const plan = syncPlan(EMBEDDED_OFAC_RELEASE, release);
   if (check) {
-    if (status === "stale") {
-      console.error(`sync-embedded-feeds: the embedded OFAC snapshot (${embedded}) is older than the published release (${published}): run npx tsx scripts/sync-embedded-feeds.ts and commit`);
+    if (!plan.passes) {
+      console.error(`sync-embedded-feeds: the embedded OFAC snapshot (${embedded}) is ${plan.why}: run npx tsx scripts/sync-embedded-feeds.ts and commit`);
       process.exit(1);
     }
-    console.log(`sync-embedded-feeds: the embedded OFAC snapshot (${embedded}) is ${status === "current" ? "the published release" : `newer than the published release (${published})`}`);
+    console.log(`sync-embedded-feeds: the embedded OFAC snapshot (${embedded}) is ${plan.why}`);
     return;
   }
-  if (status !== "stale") {
-    console.log(`sync-embedded-feeds: nothing to do (embedded ${embedded}, published ${published})`);
+  if (plan.action === "nothing") {
+    console.log(`sync-embedded-feeds: nothing to do (embedded ${embedded}: ${plan.why})`);
+    return;
+  }
+  // Which release the snapshot is: written with it, and for a snapshot that is the published list with no release recorded.
+  const record = release.xml_sha256 && release.released_at ? renderOfacRelease({ publish_date: published, xml_sha256: release.xml_sha256, generated_at: release.released_at }) : null;
+  if (plan.action === "record") {
+    if (record) writeFileSync(OFAC_RELEASE_MODULE, record);
+    console.log(`sync-embedded-feeds: the embedded snapshot is ${plan.why} (${published}); src/data/ofac-release.ts now records it (signed ${release.released_at})`);
     return;
   }
   const { meta, rows } = await verifyPublishedOfac(manifest, signature, await fetchFeed("ofac-sdn.json"));
   writeFileSync(OFAC_MODULE, renderOfacModule(meta, rows));
-  console.log(`sync-embedded-feeds: src/data/ofac-sdn.ts ${embedded} → ${meta.publish_date} (${rows.length} addresses, SDN.XML sha256:${meta.sha256.slice(0, 12)}…)`);
+  if (record) writeFileSync(OFAC_RELEASE_MODULE, record);
+  console.log(`sync-embedded-feeds: src/data/ofac-sdn.ts ${embedded} → ${meta.publish_date} (it was ${plan.why}; ${rows.length} addresses, SDN.XML sha256:${meta.sha256.slice(0, 12)}…)`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

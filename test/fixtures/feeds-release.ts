@@ -10,18 +10,21 @@ export const NEW_SANCTIONED = "0x9999999999999999999999999999999999999999";
 /** One day after the embedded OFAC snapshot. */
 export const OFAC_NEXT = new Date(Date.parse(`${OFAC_SDN_META.publish_date}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
 export const EMBEDDED = { metamaskAsOf: "2026-01-01", metamaskEntries: 150, ofacRows: OFAC_SDN_META.addresses };
+/** When `release()` says its manifest was signed, unless told otherwise. */
+export const RELEASE_GENERATED_AT = "2026-10-03T11:00:00Z";
 const sha = (b: Uint8Array | string) => createHash("sha256").update(b).digest("hex");
 
-export function release(ofacDate = OFAC_NEXT, metamaskDate = "2026-01-02") {
+/** `generatedAt`, `xmlSha` and `address` tell two releases of one OFAC date apart: when the manifest was signed, the SDN.XML digest, the address added. */
+export function release(ofacDate = OFAC_NEXT, metamaskDate = "2026-01-02", opts: { generatedAt?: string; xmlSha?: string; address?: string } = {}) {
   const bin = buildHashBlob(Array.from({ length: 200 }, (_, i) => `phish-${i}.example`));
   const mmJson = JSON.stringify({ meta: { as_of: metamaskDate }, allowlist: [] });
-  const rows = [...OFAC_SDN_ADDRESSES, [NEW_SANCTIONED, "ETH", 1, "TEST ENTITY"] as const];
+  const rows = [...OFAC_SDN_ADDRESSES, [opts.address ?? NEW_SANCTIONED, "ETH", 1, "TEST ENTITY"] as const];
   const ofacJson = JSON.stringify({ meta: { source: "test" }, rows });
   const manifest = JSON.stringify({
     format: 1,
-    generated_at: "2026-10-03T11:00:00Z",
+    generated_at: opts.generatedAt ?? RELEASE_GENERATED_AT,
     metamask: { as_of: metamaskDate, entries: bin.byteLength / 8, bin_sha256: sha(bin), json_sha256: sha(mmJson) },
-    ofac: { publish_date: ofacDate, addresses: rows.length, json_sha256: sha(ofacJson) },
+    ofac: { publish_date: ofacDate, addresses: rows.length, json_sha256: sha(ofacJson), ...(opts.xmlSha ? { xml_sha256: opts.xmlSha } : {}) },
   });
   const sig = sign(null, Buffer.from(manifest), privateKey).toString("base64url");
   const files: Record<string, Uint8Array | string> = { "manifest.json": manifest, "manifest.sig": sig, "metamask-phishing.bin": bin, "metamask.json": mmJson, "ofac-sdn.json": ofacJson };

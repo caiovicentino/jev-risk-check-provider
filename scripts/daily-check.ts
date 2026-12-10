@@ -24,6 +24,7 @@ import { fileURLToPath } from "node:url";
 import { NETWORK_PRICES } from "../deploy/pricing.js";
 import { RPC_ENDPOINTS } from "../src/rpc.js";
 import { SOLANA_MAINNET } from "../src/chains.js";
+import { artifactDigest } from "../src/sanctions.js";
 import { bearerToken } from "./bearer.js";
 
 const PRODUCTION = "https://x402check.xyz";
@@ -75,7 +76,7 @@ type ChainView = { status: string; lag_blocks: number; gaps: number; unbroken_si
 export type Status = {
   version: string;
   data: {
-    ofac_sdn: { as_of: string; age_days: number; origin: string };
+    ofac_sdn: { as_of: string; age_days: number; origin: string; digest?: string };
     metamask_phishing: { as_of: string; age_days: number; origin: string };
     scamsniffer: { status?: string; stale?: boolean; refreshed_at?: string };
     kit_watch: { status: string; age_s?: number | null; chains: Record<string, ChainView> };
@@ -110,8 +111,32 @@ const LAG: Record<string, { warn: number; fail: number }> = { "eip155:1": { warn
  */
 const KIT_WATCH_STALLED_S = 360;
 
+/** The published feeds release: each list's date, and the OFAC list's SDN.XML digest ("sha256:…"). */
+export type Published = { metamask?: string; ofac?: string; ofacDigest?: string };
+
+/**
+ * Whether the OFAC list an isolate serves is behind the published one: an earlier date, or, since
+ * 0.6.33 says which list it serves, the published date with another list (OFAC published twice that day).
+ */
+export function ofacBehind(served: Status["data"]["ofac_sdn"], published: Published | undefined): boolean {
+  if (!published?.ofac) return false;
+  if (served.as_of !== published.ofac) return served.as_of < published.ofac;
+  return !!served.digest && !!published.ofacDigest && served.digest !== published.ofacDigest;
+}
+
+/** The published lists, from the feeds manifest (pure). The digest is taken only when it is one. */
+export function publishedFrom(m: { metamask?: { as_of?: string }; ofac?: { publish_date?: string; xml_sha256?: unknown } } | null): Published {
+  const ofacDigest = artifactDigest(m?.ofac?.xml_sha256);
+  return { ...(m?.metamask?.as_of ? { metamask: m.metamask.as_of } : {}), ...(m?.ofac?.publish_date ? { ofac: m.ofac.publish_date } : {}), ...(ofacDigest ? { ofacDigest } : {}) };
+}
+
+/** Of two isolates' OFAC lists, the one to report: the second when its date is later, or when it is not behind and the first is (pure). */
+export function fresherOfac(first: Status["data"]["ofac_sdn"], again: Status["data"]["ofac_sdn"], published: Published): Status["data"]["ofac_sdn"] {
+  return again.as_of > first.as_of || (ofacBehind(first, published) && !ofacBehind(again, published)) ? again : first;
+}
+
 /** The checks on /status alone, against the last run's state (pure: tested in test/daily-check.test.ts). */
-export function statusChecks(status: Status, prev: State | null, published?: { metamask?: string; ofac?: string }): Check[] {
+export function statusChecks(status: Status, prev: State | null, published?: Published): Check[] {
   const out: Check[] = [];
   const add = (id: string, level: Level, detail: string) => out.push({ id, level, detail });
 
@@ -139,8 +164,7 @@ export function statusChecks(status: Status, prev: State | null, published?: { m
   // its first refresh, so the comparison is with what the feeds branch publishes.
   const d = status.data;
   add("feeds.scamsniffer", d.scamsniffer.stale || d.scamsniffer.status === "unavailable" ? "warn" : "ok", `refreshed ${d.scamsniffer.refreshed_at ?? "?"}${d.scamsniffer.stale ? " (STALE)" : ""}`);
-  const behind = (served: string, pub: string | undefined) => !!pub && served < pub;
-  add("feeds.ofac", behind(d.ofac_sdn.as_of, published?.ofac) ? "warn" : "ok", `served ${d.ofac_sdn.as_of} (${d.ofac_sdn.origin}), published ${published?.ofac ?? "?"}`);
+  add("feeds.ofac", ofacBehind(d.ofac_sdn, published) ? "warn" : "ok", `served ${d.ofac_sdn.as_of} (${d.ofac_sdn.origin}), published ${published?.ofac ?? "?"}${ofacBehind(d.ofac_sdn, published) && d.ofac_sdn.as_of === published?.ofac ? ": the same date, another list" : ""}`);
   const mmBehindDays = published?.metamask ? Math.round((Date.parse(published.metamask) - Date.parse(d.metamask_phishing.as_of)) / 86_400_000) : 0;
   add("feeds.metamask", mmBehindDays > 2 ? "warn" : "ok", `served ${d.metamask_phishing.as_of} (${d.metamask_phishing.origin}), published ${published?.metamask ?? "?"}${mmBehindDays > 2 ? `: this isolate is ${mmBehindDays} days behind` : ""}`);
   if (status.refresh.error) add("feeds.refresh", "warn", status.refresh.error);
@@ -458,21 +482,22 @@ async function main(): Promise<void> {
   add("healthz", health.status === 200 && hz.ok && hz.attestation_key === "ok" ? "ok" : "fail", `HTTP ${health.status} v${hz.version} ${hz.commit} key ${hz.attestation_key}`);
   const statusRes = await http("/status");
   const status = parse<Status>(statusRes.text);
-  let published: { metamask?: string; ofac?: string } = {};
+  let published: Published = {};
   await guard("feeds.published", async () => {
-    const m = parse<{ metamask?: { as_of?: string }; ofac?: { publish_date?: string } }>((await http(`https://raw.githubusercontent.com/${REPO}/feeds/manifest.json`)).text);
-    published = { ...(m?.metamask?.as_of ? { metamask: m.metamask.as_of } : {}), ...(m?.ofac?.publish_date ? { ofac: m.ofac.publish_date } : {}) };
+    // Read from the raw CDN, which can serve a copy some minutes old: right after a second publication on one date, a Worker
+    // already on the new list reads as "another list" for that run.
+    published = publishedFrom(parse<Parameters<typeof publishedFrom>[0]>((await http(`https://raw.githubusercontent.com/${REPO}/feeds/manifest.json`)).text));
   });
   // /status describes the isolate that answered. A new isolate waits up to 2.5 s for its feeds
   // before answering (as a paid request does), and can still answer behind when they take longer.
   // A list behind the published one is looked at again on up to two more isolates before it counts.
-  const behind = (s: Status) => (!!published.metamask && s.data.metamask_phishing.as_of < published.metamask) || (!!published.ofac && s.data.ofac_sdn.as_of < published.ofac);
+  const behind = (s: Status) => (!!published.metamask && s.data.metamask_phishing.as_of < published.metamask) || ofacBehind(s.data.ofac_sdn, published);
   if (status && behind(status)) {
     for (let i = 0; i < 2 && behind(status); i++) {
       await new Promise((r) => setTimeout(r, 3000));
       const again = parse<Status>((await http("/status")).text);
       if (again && again.data.metamask_phishing.as_of > status.data.metamask_phishing.as_of) status.data.metamask_phishing = again.data.metamask_phishing;
-      if (again && again.data.ofac_sdn.as_of > status.data.ofac_sdn.as_of) status.data.ofac_sdn = again.data.ofac_sdn;
+      if (again) status.data.ofac_sdn = fresherOfac(status.data.ofac_sdn, again.data.ofac_sdn, published);
     }
   }
   if (!status) add("status", "fail", `HTTP ${statusRes.status}: not JSON`);
@@ -592,7 +617,7 @@ async function main(): Promise<void> {
       add("feeds.embedded", "ok", "the embedded OFAC snapshot matches the published release");
     } catch (err) {
       const code = (err as { status?: number }).status;
-      add("feeds.embedded", "warn", code === 1 ? "the embedded OFAC snapshot is older than the published release: sync it before the next deploy" : "could not compare the embedded OFAC snapshot");
+      add("feeds.embedded", "warn", code === 1 ? "the embedded OFAC snapshot is not the published release, or records no release: sync it before the next deploy" : "could not compare the embedded OFAC snapshot");
     }
   });
   await guard("npm", async () => {

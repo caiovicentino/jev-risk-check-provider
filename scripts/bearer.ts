@@ -4,11 +4,13 @@
 // pasted with a line break inside it went to the terminal, the daily report or a CI log
 // (2026-12-06 review). A token that cannot be a header value is therefore never sent.
 
+import { isOneToken } from "../src/token.js";
+
 /** The token, trimmed, or undefined when there is none or it holds anything but printable ASCII (said without the value). */
 export function bearerToken(value: string | null | undefined, name: string, warn: (line: string) => void = console.warn): string | undefined {
   const token = value?.trim();
   if (!token) return undefined;
-  if (/^[\x21-\x7e]+$/.test(token)) return token;
+  if (isOneToken(token)) return token;
   warn(`${name} is not one token (it holds something that is not printable ASCII): not sent`);
   return undefined;
 }

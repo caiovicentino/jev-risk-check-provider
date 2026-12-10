@@ -207,7 +207,7 @@ Local dev uses **port 8799**: `npm run dev:worker`.
 ### 3.3 Release
 
 1. Bump the version in `src/provider.ts` (`PROVIDER_VERSION`), in `package.json`, and in `package-lock.json` (two root fields).
-2. Sync the embedded OFAC snapshot with the published release: `npx tsx scripts/sync-embedded-feeds.ts` (it verifies the release as the Worker does and rewrites `src/data/ofac-sdn.ts` only when the published one is newer). A brand-new isolate screens against it until KV or the network gives it a newer one, and `scripts/deploy.sh` refuses an older snapshot.
+2. Sync the embedded OFAC snapshot with the published release: `npx tsx scripts/sync-embedded-feeds.ts` (it verifies the release as the Worker does and rewrites `src/data/ofac-sdn.ts` only when the published one is newer, by the Worker's own rule: a later date, or another list of the same date signed later; it writes `src/data/ofac-release.ts` with it, which records the release the snapshot is, and commit both). A brand-new isolate screens against it until KV or the network gives it a newer one, and `scripts/deploy.sh` refuses an older snapshot.
 3. Add a `CHANGELOG.md` entry, and update `README.md`, `docs/EVIDENCE.md`, `deploy/README.md` and this file as needed.
 4. Push, wait for CI, deploy (§3.2) and verify.
 5. `git tag -a vX.Y.Z`, push, then `gh release create vX.Y.Z --notes-file …`.

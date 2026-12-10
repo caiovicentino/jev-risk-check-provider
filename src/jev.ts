@@ -4,6 +4,7 @@ import { analyzeDomain, type DomainAnalysis } from "./domain-analysis.js";
 import { parseSubject, type Subject } from "./address.js";
 import { screenSubject, type SanctionsEvidence } from "./sanctions.js";
 import type { FeedResult } from "./threat-intel.js";
+import { isOneToken } from "./token.js";
 
 export type JevConfig = {
   apiKey: string;
@@ -170,12 +171,17 @@ export class JevClient {
   private readonly fetchImpl: typeof fetch;
 
   constructor(config: JevConfig) {
-    this.apiKey = config.apiKey;
+    // A key that cannot be a header value is never sent: under Node the error of a header with a line break names
+    // the whole value, and it was thrown on from here as "network error: …" (2026-12-07 review; workerd's error
+    // does not carry the value). Each check then fails closed at once, with no request and no retry.
+    const apiKey = config.apiKey.trim();
+    this.apiKey = isOneToken(apiKey) ? apiKey : "";
     this.baseUrl = config.baseUrl ?? DEFAULT_BASE_URL;
     this.model = config.model ?? DEFAULT_MODEL;
     this.fetchImpl = config.fetchImpl ?? fetch;
   }
   async systemOne(state: object, questions: JevQuestions): Promise<{ answers: JevAnswers; usage: Usage; modelId?: string | undefined }> {
+    if (!this.apiKey) throw new JevUnavailableError("the model key is not one token (it is empty or holds something that is not printable ASCII): not sent");
     let lastError: JevUnavailableError | null = null;
     // One budget for every attempt (retries included): a late verdict is worth nothing to the caller.
     const deadline = AbortSignal.timeout(8000);
