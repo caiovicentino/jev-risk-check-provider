@@ -100,6 +100,16 @@ export type State = {
 /** How far behind each chain may be, in blocks: a warning past 5 minutes, a failure past an hour. */
 const LAG: Record<string, { warn: number; fail: number }> = { "eip155:1": { warn: 25, fail: 300 }, "eip155:8453": { warn: 1500, fail: 18000 } };
 
+/**
+ * `/status` calls the watch stale once its stats are older than 180 s. A run holds its lease for up
+ * to 5 minutes and the next one starts within the cron's minute, so stats up to 360 s old are a
+ * slow run, not a stalled watch (AGENTS.md §3.8). On 2026-12-09 one run of 122 s made the two-hourly
+ * watch fail while the chain's lag was 0, and the next minute's run recorded no new hole. From
+ * 2026-12-09 15:00 to 2026-12-10 12:45 UTC, 13 runs took more than 30 s, the longest 57 s, and no
+ * invocation failed (Cloudflare's analytics, by the minute); the two days before had runs of up to 155 s.
+ */
+const KIT_WATCH_STALLED_S = 360;
+
 /** The checks on /status alone, against the last run's state (pure: tested in test/daily-check.test.ts). */
 export function statusChecks(status: Status, prev: State | null, published?: { metamask?: string; ofac?: string }): Check[] {
   const out: Check[] = [];
@@ -137,7 +147,8 @@ export function statusChecks(status: Status, prev: State | null, published?: { m
 
   // Kit watch: lag, errors, queued work, and whether coverage gained a hole since the last run.
   const kw = d.kit_watch;
-  add("kit_watch", kw.status === "stale" ? "fail" : kw.status === "ok" ? "ok" : "warn", `status ${kw.status}, stats ${kw.age_s ?? "?"} s old`);
+  const stalled = kw.status === "stale" && !(typeof kw.age_s === "number" && kw.age_s <= KIT_WATCH_STALLED_S);
+  add("kit_watch", stalled ? "fail" : kw.status === "ok" ? "ok" : "warn", `status ${kw.status}, stats ${kw.age_s ?? "?"} s old${kw.status === "stale" && !stalled ? `: a run under way may explain up to ${KIT_WATCH_STALLED_S} s` : ""}`);
   for (const [chain, c] of Object.entries(kw.chains ?? {})) {
     const lag = LAG[chain] ?? { warn: 100, fail: 1000 };
     const was = prev?.kit_watch?.[chain];

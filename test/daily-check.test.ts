@@ -7,14 +7,14 @@ import { challengeCheck, cpuCheck, feedsRunCheck, statusChecks, type Check, type
 
 const SOL = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp";
 const route = (network: string, margin: number | null, extra: Record<string, unknown> = {}) => ({ network, facilitator: "cdp", transfer_method: "eip3009", margin_usd: margin, margin_pct: margin === null ? null : Math.round(margin * 100000) / 10, offered: true, ...extra });
-function status(over: { payments?: Status["payments"]; chains?: Status["data"]["kit_watch"]["chains"]; kwStatus?: string; canary?: Status["model"]["canary"]; facilitators?: Status["facilitators"] } = {}): Status {
+function status(over: { payments?: Status["payments"]; chains?: Status["data"]["kit_watch"]["chains"]; kwStatus?: string; kwAge?: number | null; canary?: Status["model"]["canary"]; facilitators?: Status["facilitators"] } = {}): Status {
   return {
     version: "0.6.9",
     data: {
       ofac_sdn: { as_of: "2026-10-14", age_days: 1, origin: "kv" },
       metamask_phishing: { as_of: "2026-10-15", age_days: 0, origin: "refreshed" },
       scamsniffer: { stale: false, refreshed_at: "2026-10-15T17:37:15Z" },
-      kit_watch: { status: over.kwStatus ?? "ok", age_s: 20, chains: over.chains ?? { "eip155:1": { status: "ok", lag_blocks: 0, gaps: 100, unbroken_since: 500, pending_reads: 0 }, "eip155:8453": { status: "ok", lag_blocks: 3, gaps: 10, unbroken_since: 900, pending_reads: 0 } } },
+      kit_watch: { status: over.kwStatus ?? "ok", age_s: over.kwAge === undefined ? 20 : over.kwAge, chains: over.chains ?? { "eip155:1": { status: "ok", lag_blocks: 0, gaps: 100, unbroken_since: 500, pending_reads: 0 }, "eip155:8453": { status: "ok", lag_blocks: 3, gaps: 10, unbroken_since: 900, pending_reads: 0 } } },
     },
     refresh: { checked_at: null, published_at: null, error: null },
     payments: over.payments ?? [route("eip155:8453", 0.00243), route(SOL, 0.00193, { facilitator: "dexter", transfer_method: "svm" })],
@@ -48,7 +48,14 @@ test("kit watch: a new hole or a moved unbroken_since warns; a big hole, an hour
   assert.equal(level(statusChecks(status({ chains: chains({ lag_blocks: 30 }) }), prev), "kit_watch.ethereum"), "warn");
   assert.equal(level(statusChecks(status({ chains: chains({ pending_reads: 50 }) }), prev), "kit_watch.ethereum"), "warn");
   assert.equal(level(statusChecks(status({ chains: chains({ error: "Error: rpc http 429" }) }), prev), "kit_watch.ethereum"), "warn");
-  assert.equal(level(statusChecks(status({ kwStatus: "stale" }), prev), "kit_watch"), "fail");
+  // Stats up to 360 s old are a slow run (2026-12-09: one of 122 s, stats 216 s old, lag 0); older, or of no known age, the watch has stalled.
+  assert.deepEqual(statusChecks(status({ kwStatus: "stale", kwAge: 216 }), prev).find((c) => c.id === "kit_watch"), { id: "kit_watch", level: "warn", detail: "status stale, stats 216 s old: a run under way may explain up to 360 s" });
+  assert.equal(level(statusChecks(status({ kwStatus: "stale", kwAge: 360 }), prev), "kit_watch"), "warn");
+  assert.equal(level(statusChecks(status({ kwStatus: "stale", kwAge: 361 }), prev), "kit_watch"), "fail");
+  assert.equal(level(statusChecks(status({ kwStatus: "stale", kwAge: null }), prev), "kit_watch"), "fail");
+  assert.equal(level(statusChecks(status({ kwStatus: "stale", kwAge: Number.NaN }), prev), "kit_watch"), "fail");
+  assert.deepEqual(statusChecks(status({ kwStatus: "stale", kwAge: 4000 }), prev).find((c) => c.id === "kit_watch"), { id: "kit_watch", level: "fail", detail: "status stale, stats 4000 s old" });
+  assert.equal(level(statusChecks(status({ kwStatus: "degraded", kwAge: 20 }), prev), "kit_watch"), "warn");
   // The first run has nothing to compare with: no delta, no warning.
   assert.equal(level(statusChecks(status({ chains: chains({ gaps: 5000 }) }), null), "kit_watch.ethereum"), "ok");
 });
