@@ -31,20 +31,26 @@ export function embeddedStatus(embedded: OfacRelease, published: OfacRelease, no
   return embedded.publish_date > published.publish_date ? "ahead" : "current";
 }
 
-export type SyncPlan = { action: "nothing" | "record" | "rewrite"; passes: boolean; why: string };
+export type SyncPlan = { action: "nothing" | "record" | "rewrite"; passes: boolean; why: string; first?: string };
+
+/** What to do before the sync with a snapshot that may be the newer list (pure text, for `--check`). */
+const PUBLISH_FIRST = "when it was rebuilt from an SDN.XML newer than the published one, publish that list first (gh workflow run feeds.yml): the sync writes the published list over it, and a new isolate takes the published one from KV";
 
 /**
  * What the sync does about the published release, whether `--check` passes, and why (pure). A
  * snapshot that is the published list with no release recorded for it does not pass: the Worker
  * could not order it against an earlier release of its date in KV, and would take that one
  * (2026-12-10 review). One rebuilt from SDN.XML ahead of the published date records none, and passes.
+ * One rebuilt on the published date as another list may be OFAC's second publication of that day,
+ * which the sync would write the first over: `first` says to publish it before (2026-12-11 review).
  */
 export function syncPlan(embedded: OfacRelease, published: OfacRelease, now = Date.now()): SyncPlan {
   const status = embeddedStatus(embedded, published, now);
   const sameDate = embedded.publish_date === published.publish_date;
   if (status === "stale") {
-    const why = !sameDate ? `older than the published release (${published.publish_date})` : embedded.released_at ? "not the published release: another list of the same date was signed later" : "not the published release: it is another list of the same date, and records no release to order the two by";
-    return { action: "rewrite", passes: false, why };
+    const unordered = sameDate && !embedded.released_at;
+    const why = !sameDate ? `older than the published release (${published.publish_date})` : unordered ? "not the published release: it is another list of the same date, and records no release to order the two by" : "not the published release: another list of the same date was signed later";
+    return { action: "rewrite", passes: false, why, ...(unordered ? { first: PUBLISH_FIRST } : {}) };
   }
   if (status === "ahead") return { action: "nothing", passes: true, why: `newer than the published release (${published.publish_date})` };
   const sameList = !!published.digest && published.digest === embedded.digest;
@@ -125,7 +131,7 @@ async function main(): Promise<void> {
   const plan = syncPlan(EMBEDDED_OFAC_RELEASE, release);
   if (check) {
     if (!plan.passes) {
-      console.error(`sync-embedded-feeds: the embedded OFAC snapshot (${embedded}) is ${plan.why}: run npx tsx scripts/sync-embedded-feeds.ts and commit`);
+      console.error(`sync-embedded-feeds: the embedded OFAC snapshot (${embedded}) is ${plan.why}: ${plan.first ? `${plan.first}; then ` : ""}run npx tsx scripts/sync-embedded-feeds.ts and commit`);
       process.exit(1);
     }
     console.log(`sync-embedded-feeds: the embedded OFAC snapshot (${embedded}) is ${plan.why}`);

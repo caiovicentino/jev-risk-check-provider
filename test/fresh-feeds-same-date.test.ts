@@ -119,7 +119,7 @@ test("KV on a new isolate: a later release of the same date is applied, an earli
   assert.deepEqual([listed(THIRD), listed(SECOND), sanctionsListMeta().released_at], [true, false, at(4)]);
 });
 
-test("a release that KV applies while the network refresh waits for it is not taken back", async (t) => {
+test("a release that KV applies while the network refresh waits for it is not taken back, nor one the refresh applies while KV's copy is verified", async (t) => {
   // Two days after the list in use; the clock follows (a date more than a day ahead is refused).
   const next = OFAC_NEXT > DAY ? OFAC_NEXT : new Date(Date.parse(`${DAY}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
   const later = new Date(Date.parse(`${next}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
@@ -147,6 +147,26 @@ test("a release that KV applies while the network refresh waits for it is not ta
   await refreshFeeds(BASE, EMBEDDED, during, TEST_PUBLIC_KEY, { kv: memoryKv(), kvRelease: async () => null });
   assert.ok(slower.fetched.includes("ofac-sdn.json"), "it was ahead when the download began");
   assert.deepEqual([sanctionsListMeta().released_at, listed(THIRD), listed(FIRST)], [signed(13), true, false]);
+
+  // The other way round: the refresh applies a release while KV's copy, which was ahead when it was read, is being
+  // verified (its checksum is the first thing awaited after that comparison). What the refresh applied was signed
+  // later, and stays (2026-12-11 review: only a count of `ofacAhead(` in the source held this).
+  const fromKv = release(later, "2026-01-02", { generatedAt: signed(14), xmlSha: "6".repeat(64), address: FIRST });
+  const fromNetwork = release(later, "2026-01-02", { generatedAt: signed(15), xmlSha: "7".repeat(64), address: SECOND });
+  const third = memoryKv();
+  third.data.set(OFAC_KV_KEY, JSON.stringify({ manifest: fromKv.manifest, sig: fromKv.sig, ofac: fromKv.ofacJson }));
+  const digest = crypto.subtle.digest.bind(crypto.subtle);
+  let refreshed = false;
+  t.mock.method(crypto.subtle, "digest", async (...args: Parameters<typeof digest>) => {
+    if (!refreshed) {
+      refreshed = true;
+      await refreshFeeds(BASE, EMBEDDED, fromNetwork.fetchImpl, TEST_PUBLIC_KEY);
+    }
+    return digest(...args);
+  });
+  assert.equal((await loadOfacFromKv(third, EMBEDDED, TEST_PUBLIC_KEY))?.released_at, signed(14), "what KV holds is returned");
+  assert.ok(refreshed && fromNetwork.fetched.includes("ofac-sdn.json"), "the refresh ran during the verification");
+  assert.deepEqual([sanctionsListMeta().released_at, listed(SECOND), listed(FIRST)], [signed(15), true, false]);
 });
 
 test("an isolate that wrote a release to KV knows KV holds it: the next refresh writes nothing", async (t) => {

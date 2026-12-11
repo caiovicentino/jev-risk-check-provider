@@ -13,7 +13,8 @@
 // PROBE_CREDIT_TOKEN_FILE) when there is one, so its checks stay usable by later probes; without
 // it a new token is minted and saved there (mode 600; its place is reserved before the pack is
 // paid for, eval/token-file.ts). Earlier runs discarded each new token. No pack is bought while
-// that file holds something else, or while a `.new` beside it is left from a run that did not finish.
+// that file holds something else, and no new token is minted while a `.new` beside it is left from
+// a run that did not finish (a top-up of the token in the file takes no place, and goes ahead).
 import { createHash } from "node:crypto";
 import { NETWORK_PRICES, SIMULATION_PRICE } from "../deploy/pricing.js";
 import { CREDIT_CHECK_PRICE } from "../deploy/credits.js";

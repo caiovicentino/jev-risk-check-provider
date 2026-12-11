@@ -3,7 +3,8 @@
 // (2026-12-09 review of eval/security-v5.ts).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, closeSync, existsSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import fs, { chmodSync, closeSync, existsSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { keepWhatWasBought, reserveTokenFile, type TokenPlace } from "../eval/token-file.js";
@@ -87,6 +88,68 @@ test("token file: a token that could not take its place stays in the reserved fi
     chmodSync(dir, 0o700);
     assert.throws(() => reserveTokenFile(file), /is left from a run that did not finish/u);
     assert.equal(readFileSync(`${file}.new`, "utf8"), `${TOKEN}\n`, "not written over, not removed");
+  });
+});
+
+/** Runs `run` with functions of node:fs replaced, also for the module under test: its named imports follow. */
+function withFs(patch: Partial<typeof fs>, run: () => void): void {
+  const real = Object.fromEntries(Object.keys(patch).map((name) => [name, fs[name as keyof typeof fs]]));
+  Object.assign(fs, patch);
+  syncBuiltinESMExports();
+  try {
+    run();
+  } finally {
+    Object.assign(fs, real);
+    syncBuiltinESMExports();
+  }
+}
+
+test("token file: a token that could not be written says that it was paid for, and one that was is on disk before it takes its place", () => {
+  // A disk that fills between the reservation and the purchase's answer: the raw error read as if nothing had been
+  // bought, and the next run called the empty file deletable (2026-12-11 review).
+  for (const failing of ["writeFileSync", "fsyncSync"] as const) {
+    inFolder((file, dir) => {
+      const place = reserveTokenFile(file);
+      const noSpace = (): never => {
+        throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+      };
+      let thrown: unknown;
+      withFs({ [failing]: noSpace }, () => {
+        try {
+          place.keep(TOKEN);
+        } catch (err) {
+          thrown = err;
+        }
+      });
+      assert.ok(thrown instanceof Error, failing);
+      assert.match(thrown.message, /^the token was paid for and could not be written to \S+credit-token\.new: it is saved nowhere, and that file holds none of it or a part$/u);
+      assert.equal((thrown.cause as NodeJS.ErrnoException).code, "ENOSPC");
+      assert.ok(!`${thrown.message} ${String(thrown.cause)}`.includes(TOKEN), "the token is in no message");
+      assert.deepEqual(readdirSync(dir), ["credit-token.new"], "nothing took the token file's place");
+      assert.throws(() => place.keep(TOKEN), /already kept or dropped/u);
+      assert.throws(() => reserveTokenFile(file), /is left from a run that did not finish/u);
+    });
+  }
+  // The token is flushed before the rename: after a crash, the token file is the old one or the whole new one.
+  inFolder((file) => {
+    const calls: string[] = [];
+    const { fsyncSync, renameSync } = fs;
+    const place = reserveTokenFile(file);
+    withFs(
+      {
+        fsyncSync: (fd) => {
+          calls.push("fsync");
+          fsyncSync(fd);
+        },
+        renameSync: (from, to) => {
+          calls.push("rename");
+          renameSync(from, to);
+        },
+      },
+      () => place.keep(TOKEN),
+    );
+    assert.deepEqual(calls, ["fsync", "rename"]);
+    assert.equal(readFileSync(file, "utf8"), `${TOKEN}\n`);
   });
 });
 

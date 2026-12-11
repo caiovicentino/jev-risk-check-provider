@@ -84,6 +84,11 @@ test("what the sync does and whether the deploy check passes: by the Worker's ru
   // When it is another list of that date, the published one is taken, and the reason says the order is not known.
   assert.equal(plan({ publish_date: "2026-10-02", digest: digest("c") }, synced), "rewrite fails");
   assert.match(syncPlan({ publish_date: "2026-10-02", digest: digest("c") }, synced, now).why, /records no release to order the two by/u);
+  // It may be OFAC's second publication of that day, rebuilt by hand: the sync would write the first over it, and a new
+  // isolate takes the published one from KV. The check says to publish it first, and only then (2026-12-11 review).
+  assert.match(syncPlan({ publish_date: "2026-10-02", digest: digest("c") }, synced, now).first ?? "", /publish that list first \(gh workflow run feeds\.yml\)/u);
+  for (const ordered of [syncPlan(synced, { publish_date: "2026-10-02", digest: digest("b"), released_at: "2026-10-02T21:00:00.000Z" }, now), syncPlan({ publish_date: "2026-09-29" }, synced, now), syncPlan({ publish_date: "2026-10-02", digest: digest("a") }, synced, now)]) assert.equal(ordered.first, undefined);
+  assert.ok(readFileSync(new URL("../scripts/sync-embedded-feeds.ts", import.meta.url), "utf8").includes('is ${plan.why}: ${plan.first ? `${plan.first}; then ` : ""}run npx tsx scripts/sync-embedded-feeds.ts and commit`);\n      process.exit(1);'));
   assert.match(syncPlan(synced, { publish_date: "2026-10-02", digest: digest("b"), released_at: "2026-10-02T21:00:00.000Z" }, now).why, /another list of the same date was signed later/u);
   assert.match(syncPlan({ publish_date: "2026-09-29" }, synced, now).why, /older than the published release \(2026-10-02\)/u);
   assert.match(syncPlan(synced, { publish_date: "2026-10-02", digest: digest("b"), released_at: "2026-10-02T09:00:00.000Z" }, now).why, /ahead of the published release \(an earlier release of the same date\)/u);

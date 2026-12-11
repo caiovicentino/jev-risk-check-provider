@@ -5,9 +5,11 @@
 // something else was moved aside before the purchase and stayed aside when nothing was bought.
 //
 // A `<file>.new` that a run leaves behind (it was interrupted during the purchase, or a rename
-// failed after it) stops the next run before it buys anything, and is never removed here: it may
-// hold a token that was paid for, or belong to a run that is still buying. Move it to `<file>`
-// when it holds a token, delete it when it is empty (2026-12-10 review).
+// failed after it) stops the next run that would mint a token before it buys anything, and is
+// never removed here: it may hold a token that was paid for, or belong to a run that is still
+// buying. Move it to `<file>` when it holds a token, delete it when it is empty (2026-12-10 review).
+// A token that could not be written there at all is saved nowhere, and the error says that it was
+// paid for: the raw write error read as if nothing had been bought (2026-12-11 review).
 import { closeSync, fsyncSync, lstatSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 
 export type TokenPlace = {
@@ -58,6 +60,8 @@ export function reserveTokenFile(file: string): TokenPlace {
       try {
         writeFileSync(fd, `${token}\n`);
         fsyncSync(fd);
+      } catch (err) {
+        throw new Error(`the token was paid for and could not be written to ${pending}: it is saved nowhere, and that file holds none of it or a part`, { cause: err });
       } finally {
         close();
       }
