@@ -7,9 +7,13 @@
 // A `<file>.new` that a run leaves behind (it was interrupted during the purchase, or a rename
 // failed after it) stops the next run that would mint a token before it buys anything, and is
 // never removed here: it may hold a token that was paid for, or belong to a run that is still
-// buying. Move it to `<file>` when it holds a token, delete it when it is empty (2026-12-10 review).
+// buying. Move it to `<file>` when it holds a whole token, delete it when it is empty or holds a
+// part of one (2026-12-10 review).
 // A token that could not be written there at all is saved nowhere, and the error says that it was
-// paid for: the raw write error read as if nothing had been bought (2026-12-11 review).
+// paid for: the raw write error read as if nothing had been bought (2026-12-11 review). One that
+// was written and could not be flushed may be whole in that file, and its error says that instead;
+// a close that fails stands in for neither, takes nothing from a token that was flushed, and does
+// not keep the reserved file of a purchase that bought nothing (2026-12-12 review).
 import { closeSync, fsyncSync, lstatSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 
 export type TokenPlace = {
@@ -39,13 +43,19 @@ export function reserveTokenFile(file: string): TokenPlace {
     fd = openSync(pending, "wx", 0o600);
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-    throw new Error(`${pending} is left from a run that did not finish: move it to ${file} when it holds a token, delete it when it is empty`, { cause: err });
+    throw new Error(`${pending} is left from a run that did not finish: move it to ${file} when it holds a whole token, delete it when it is empty or holds a part of one`, { cause: err });
   }
   let isOpen = true;
+  // A close that fails is never what went wrong for the caller: it would hide why a token was not saved,
+  // stop a flushed token short of its place, or leave the reserved file of a purchase that bought nothing.
   const close = (): void => {
     if (!isOpen) return;
     isOpen = false;
-    closeSync(fd);
+    try {
+      closeSync(fd);
+    } catch {
+      return;
+    }
   };
   const holdsSomething = (): boolean => {
     try {
@@ -57,14 +67,21 @@ export function reserveTokenFile(file: string): TokenPlace {
   return {
     keep(token) {
       if (!isOpen) throw new Error(`${pending} was already kept or dropped`);
+      let lost: Error | undefined;
       try {
         writeFileSync(fd, `${token}\n`);
-        fsyncSync(fd);
       } catch (err) {
-        throw new Error(`the token was paid for and could not be written to ${pending}: it is saved nowhere, and that file holds none of it or a part`, { cause: err });
-      } finally {
-        close();
+        lost = new Error(`the token was paid for and could not be written to ${pending}: it is saved nowhere, and that file holds none of it or a part`, { cause: err });
       }
+      if (!lost) {
+        try {
+          fsyncSync(fd);
+        } catch (err) {
+          lost = new Error(`the token was paid for and written to ${pending}, and the write could not be flushed to disk: move that file to ${file} by hand when it holds the whole token`, { cause: err });
+        }
+      }
+      close();
+      if (lost) throw lost;
       // From here the token is on disk: a rename that fails leaves it in `<file>.new`, and says so.
       try {
         if (holdsSomething()) {

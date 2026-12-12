@@ -4,7 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { embeddedStatus, publishedOfac, publishedOfacDate, renderOfacRelease, syncPlan, verifyPublishedOfac } from "../scripts/sync-embedded-feeds.js";
+import { checkLine, embeddedStatus, publishedOfac, publishedOfacDate, renderOfacRelease, syncPlan, verifyPublishedOfac } from "../scripts/sync-embedded-feeds.js";
 import { OFAC_RELEASE } from "../src/data/ofac-release.js";
 import { EMBEDDED_OFAC_RELEASE, embeddedReleasedAt } from "../src/sanctions.js";
 import { renderOfacModule } from "../scripts/update-ofac.js";
@@ -88,7 +88,15 @@ test("what the sync does and whether the deploy check passes: by the Worker's ru
   // isolate takes the published one from KV. The check says to publish it first, and only then (2026-12-11 review).
   assert.match(syncPlan({ publish_date: "2026-10-02", digest: digest("c") }, synced, now).first ?? "", /publish that list first \(gh workflow run feeds\.yml\)/u);
   for (const ordered of [syncPlan(synced, { publish_date: "2026-10-02", digest: digest("b"), released_at: "2026-10-02T21:00:00.000Z" }, now), syncPlan({ publish_date: "2026-09-29" }, synced, now), syncPlan({ publish_date: "2026-10-02", digest: digest("a") }, synced, now)]) assert.equal(ordered.first, undefined);
-  assert.ok(readFileSync(new URL("../scripts/sync-embedded-feeds.ts", import.meta.url), "utf8").includes('is ${plan.why}: ${plan.first ? `${plan.first}; then ` : ""}run npx tsx scripts/sync-embedded-feeds.ts and commit`);\n      process.exit(1);'));
+  const script = readFileSync(new URL("../scripts/sync-embedded-feeds.ts", import.meta.url), "utf8");
+  assert.ok(script.includes("      console.error(`sync-embedded-feeds: ${checkLine(embedded, plan)}`);\n      process.exit(1);"));
+  assert.equal(checkLine("2026-09-29", syncPlan({ publish_date: "2026-09-29" }, synced, now)), "the embedded OFAC snapshot (2026-09-29) is older than the published release (2026-10-02): run npx tsx scripts/sync-embedded-feeds.ts and commit");
+  // The plain sync is the step after publishing, and it writes nothing before; `--overwrite` is named only for the other case (2026-12-12 review).
+  assert.match(checkLine("2026-10-02", syncPlan({ publish_date: "2026-10-02", digest: digest("c") }, synced, now)), /^the embedded OFAC snapshot \(2026-10-02\) is not the published release: [^;]*: when it was rebuilt from an SDN\.XML newer than the published one, publish that list first \(gh workflow run feeds\.yml\): [^;]*; then run npx tsx scripts\/sync-embedded-feeds\.ts and commit \(it writes nothing before that list is published\)\. Only when the published list is the newer one, run it with --overwrite$/u);
+  // The sync itself writes nothing over such a snapshot unless it is told to: the runbooks run it before any check (2026-12-12 review).
+  const refusal = script.indexOf('  if (plan.first && !process.argv.includes("--overwrite")) {\n    console.error(`sync-embedded-feeds: nothing was written. The embedded OFAC snapshot (${embedded}) is ${plan.why}: ${plan.first}. When the published list is the newer one, run this with --overwrite`);\n    process.exit(1);\n  }\n');
+  const main = script.indexOf("async function main()");
+  assert.ok(refusal > main && refusal < script.indexOf("writeFileSync(", main), "before anything is written");
   assert.match(syncPlan(synced, { publish_date: "2026-10-02", digest: digest("b"), released_at: "2026-10-02T21:00:00.000Z" }, now).why, /another list of the same date was signed later/u);
   assert.match(syncPlan({ publish_date: "2026-09-29" }, synced, now).why, /older than the published release \(2026-10-02\)/u);
   assert.match(syncPlan(synced, { publish_date: "2026-10-02", digest: digest("b"), released_at: "2026-10-02T09:00:00.000Z" }, now).why, /ahead of the published release \(an earlier release of the same date\)/u);
@@ -128,4 +136,6 @@ test("deploy.sh checks the embedded snapshot after installing and before deployi
   assert.ok(install > 0 && check > install && deploy > check, "install, then the check, then wrangler deploy");
   // An ignored wrangler.json(c) or .wrangler/deploy/config.json redirect never chooses what is deployed.
   assert.match(script, /"\$\{wrangler\[@\]\}" deploy --config wrangler\.toml /);
+  // The check's own line says what to do, which is not always to sync (2026-12-12 review).
+  assert.ok(script.includes('  npx --no -- tsx scripts/sync-embedded-feeds.ts --check \\\n    || die "the embedded OFAC snapshot did not pass its check: do what the line above says (usually: run npx tsx scripts/sync-embedded-feeds.ts), then commit, push and wait for CI '));
 });

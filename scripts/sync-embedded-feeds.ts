@@ -10,6 +10,7 @@
 //
 //   npx tsx scripts/sync-embedded-feeds.ts           # rewrite src/data/ofac-sdn.ts when the published release is newer
 //   npx tsx scripts/sync-embedded-feeds.ts --check   # exit 1 when the embedded snapshot is older; 2 when it cannot tell
+//   npx tsx scripts/sync-embedded-feeds.ts --overwrite   # also over a snapshot rebuilt by hand that may be the newer list
 //
 // The files are read through the GitHub API (the raw CDN can serve a stale copy); GH_TOKEN or
 // GITHUB_TOKEN is used when set.
@@ -33,7 +34,7 @@ export function embeddedStatus(embedded: OfacRelease, published: OfacRelease, no
 
 export type SyncPlan = { action: "nothing" | "record" | "rewrite"; passes: boolean; why: string; first?: string };
 
-/** What to do before the sync with a snapshot that may be the newer list (pure text, for `--check`). */
+/** What to do before the sync with a snapshot that may be the newer list (pure text, for `--check` and for the sync, which writes nothing over one without `--overwrite`). */
 const PUBLISH_FIRST = "when it was rebuilt from an SDN.XML newer than the published one, publish that list first (gh workflow run feeds.yml): the sync writes the published list over it, and a new isolate takes the published one from KV";
 
 /**
@@ -42,7 +43,8 @@ const PUBLISH_FIRST = "when it was rebuilt from an SDN.XML newer than the publis
  * could not order it against an earlier release of its date in KV, and would take that one
  * (2026-12-10 review). One rebuilt from SDN.XML ahead of the published date records none, and passes.
  * One rebuilt on the published date as another list may be OFAC's second publication of that day,
- * which the sync would write the first over: `first` says to publish it before (2026-12-11 review).
+ * which the sync would write the first over: `first` says to publish it before (2026-12-11 review),
+ * and the sync itself writes nothing over it unless it is told to (2026-12-12 review).
  */
 export function syncPlan(embedded: OfacRelease, published: OfacRelease, now = Date.now()): SyncPlan {
   const status = embeddedStatus(embedded, published, now);
@@ -56,6 +58,12 @@ export function syncPlan(embedded: OfacRelease, published: OfacRelease, now = Da
   const sameList = !!published.digest && published.digest === embedded.digest;
   if (sameList && !embedded.released_at && published.released_at) return { action: "record", passes: false, why: "the published list, with no release recorded for it" };
   return { action: "nothing", passes: true, why: sameList ? "the published release" : published.digest ? "ahead of the published release (an earlier release of the same date)" : "of the published date (the published release does not name its SDN.XML)" };
+}
+
+/** What `--check` says of a snapshot that does not pass (pure): scripts/daily-check.ts reports this line as it is. */
+export function checkLine(embedded: string, plan: SyncPlan): string {
+  const sync = "run npx tsx scripts/sync-embedded-feeds.ts and commit";
+  return `the embedded OFAC snapshot (${embedded}) is ${plan.why}: ${plan.first ? `${plan.first}; then ${sync} (it writes nothing before that list is published). Only when the published list is the newer one, run it with --overwrite` : sync}`;
 }
 
 type PublishedManifest = { generated_at?: unknown; ofac?: { publish_date?: unknown; addresses?: unknown; json_sha256?: unknown; xml_sha256?: unknown } };
@@ -131,7 +139,7 @@ async function main(): Promise<void> {
   const plan = syncPlan(EMBEDDED_OFAC_RELEASE, release);
   if (check) {
     if (!plan.passes) {
-      console.error(`sync-embedded-feeds: the embedded OFAC snapshot (${embedded}) is ${plan.why}: ${plan.first ? `${plan.first}; then ` : ""}run npx tsx scripts/sync-embedded-feeds.ts and commit`);
+      console.error(`sync-embedded-feeds: ${checkLine(embedded, plan)}`);
       process.exit(1);
     }
     console.log(`sync-embedded-feeds: the embedded OFAC snapshot (${embedded}) is ${plan.why}`);
@@ -140,6 +148,10 @@ async function main(): Promise<void> {
   if (plan.action === "nothing") {
     console.log(`sync-embedded-feeds: nothing to do (embedded ${embedded}: ${plan.why})`);
     return;
+  }
+  if (plan.first && !process.argv.includes("--overwrite")) {
+    console.error(`sync-embedded-feeds: nothing was written. The embedded OFAC snapshot (${embedded}) is ${plan.why}: ${plan.first}. When the published list is the newer one, run this with --overwrite`);
+    process.exit(1);
   }
   // Which release the snapshot is: written with it, and for a snapshot that is the published list with no release recorded.
   const record = release.xml_sha256 && release.released_at ? renderOfacRelease({ publish_date: published, xml_sha256: release.xml_sha256, generated_at: release.released_at }) : null;

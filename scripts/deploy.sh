@@ -62,7 +62,7 @@ npm ci --ignore-scripts --no-audit --no-fund
 # 4. The embedded OFAC snapshot is the published release (or newer).
 if [ "${SKIP_FEEDS_CHECK:-}" != "1" ]; then
   npx --no -- tsx scripts/sync-embedded-feeds.ts --check \
-    || die "the embedded OFAC snapshot is not current: run npx tsx scripts/sync-embedded-feeds.ts, commit, push and wait for CI (SKIP_FEEDS_CHECK=1 skips this, in an emergency only)"
+    || die "the embedded OFAC snapshot did not pass its check: do what the line above says (usually: run npx tsx scripts/sync-embedded-feeds.ts), then commit, push and wait for CI (SKIP_FEEDS_CHECK=1 skips this, in an emergency only)"
 fi
 
 short=$(git rev-parse --short=12 HEAD)

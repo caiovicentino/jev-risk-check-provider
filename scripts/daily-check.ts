@@ -273,6 +273,17 @@ export function feedsWatch(read: () => readonly WorkflowRun[], now: number): { f
   }
 }
 
+/**
+ * `feeds.embedded` from how `sync-embedded-feeds.ts --check` ended: the check's own line, which names the one case
+ * where syncing is not the first step (a snapshot rebuilt by hand that may be the newer list; 2026-12-12 review).
+ */
+export function embeddedDetail(status: unknown, stderr: unknown): string {
+  if (status !== 1) return "could not compare the embedded OFAC snapshot";
+  const mark = "sync-embedded-feeds: ";
+  const said = (typeof stderr === "string" ? stderr : "").split("\n").filter((line) => line.startsWith(mark)).pop();
+  return said ? `${clean(said.slice(mark.length), 600)} (before the next deploy)` : "the embedded OFAC snapshot is not the published release, or records no release: sync it before the next deploy";
+}
+
 /** An error for a report line: a failed command's message carries its stderr on lines of its own, so it is cleaned like any text from others. */
 export function errorText(err: unknown): string {
   let text: string;
@@ -616,8 +627,8 @@ async function main(): Promise<void> {
       run("npx", ["tsx", "scripts/sync-embedded-feeds.ts", "--check"], 120_000);
       add("feeds.embedded", "ok", "the embedded OFAC snapshot matches the published release");
     } catch (err) {
-      const code = (err as { status?: number }).status;
-      add("feeds.embedded", "warn", code === 1 ? "the embedded OFAC snapshot is not the published release, or records no release: sync it before the next deploy" : "could not compare the embedded OFAC snapshot");
+      const failed = err as { status?: unknown; stderr?: unknown };
+      add("feeds.embedded", "warn", embeddedDetail(failed.status, failed.stderr));
     }
   });
   await guard("npm", async () => {

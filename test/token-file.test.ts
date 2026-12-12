@@ -73,7 +73,7 @@ test("token file: with nowhere to save a token, it says so before anything is pa
   // A reserved file left by a run that could not finish may hold a token: it is not written over.
   inFolder((file) => {
     writeFileSync(`${file}.new`, `${TOKEN}\n`);
-    assert.throws(() => reserveTokenFile(file), /credit-token\.new is left from a run that did not finish: move it to \S+credit-token when it holds a token, delete it when it is empty/u);
+    assert.throws(() => reserveTokenFile(file), /credit-token\.new is left from a run that did not finish: move it to \S+credit-token when it holds a whole token, delete it when it is empty or holds a part of one$/u);
     assert.equal(readFileSync(`${file}.new`, "utf8"), `${TOKEN}\n`);
   });
 });
@@ -104,51 +104,95 @@ function withFs(patch: Partial<typeof fs>, run: () => void): void {
   }
 }
 
-test("token file: a token that could not be written says that it was paid for, and one that was is on disk before it takes its place", () => {
+test("token file: a token that could not be written or flushed says that it was paid for and what its file holds, and one that was is on disk before it takes its place", () => {
+  const failing = (code: string) => (): never => {
+    throw Object.assign(new Error(`${code}: simulated`), { code });
+  };
+  /** A close that closes the descriptor and then fails, so that the test leaves none open. */
+  const closeThenFail = (closeFd: typeof fs.closeSync) => (fd: number): void => {
+    closeFd(fd);
+    failing("EIO")();
+  };
   // A disk that fills between the reservation and the purchase's answer: the raw error read as if nothing had been
-  // bought, and the next run called the empty file deletable (2026-12-11 review).
-  for (const failing of ["writeFileSync", "fsyncSync"] as const) {
-    inFolder((file, dir) => {
-      const place = reserveTokenFile(file);
-      const noSpace = (): never => {
-        throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
-      };
-      let thrown: unknown;
-      withFs({ [failing]: noSpace }, () => {
-        try {
-          place.keep(TOKEN);
-        } catch (err) {
-          thrown = err;
-        }
+  // bought, and the next run called the empty file deletable (2026-12-11 review). A flush that fails leaves the token
+  // in the file, so its error does not say that it is saved nowhere; and a close that fails as well stands in for
+  // neither error (2026-12-12 review).
+  const cases = [
+    { step: "writeFileSync", says: /^the token was paid for and could not be written to \S+credit-token\.new: it is saved nowhere, and that file holds none of it or a part$/u, holds: "" },
+    { step: "fsyncSync", says: /^the token was paid for and written to \S+credit-token\.new, and the write could not be flushed to disk: move that file to \S+credit-token by hand when it holds the whole token$/u, holds: `${TOKEN}\n` },
+  ] as const;
+  for (const { step, says, holds } of cases) {
+    for (const closeFails of [false, true]) {
+      inFolder((file, dir) => {
+        const closing = closeThenFail(fs.closeSync);
+        const place = reserveTokenFile(file);
+        let thrown: unknown;
+        withFs({ [step]: failing("ENOSPC"), ...(closeFails ? { closeSync: closing } : {}) }, () => {
+          try {
+            place.keep(TOKEN);
+          } catch (err) {
+            thrown = err;
+          }
+        });
+        const what = `${step}${closeFails ? ", and the close fails" : ""}`;
+        assert.ok(thrown instanceof Error, what);
+        assert.match(thrown.message, says, what);
+        assert.equal((thrown.cause as NodeJS.ErrnoException).code, "ENOSPC", what);
+        assert.ok(!thrown.message.includes(TOKEN), "the token is in no message");
+        assert.deepEqual(readdirSync(dir), ["credit-token.new"], "nothing took the token file's place");
+        assert.equal(readFileSync(`${file}.new`, "utf8"), holds, `${what}: the file holds what the error says`);
+        assert.throws(() => place.keep(TOKEN), /already kept or dropped/u);
+        assert.throws(() => reserveTokenFile(file), /is left from a run that did not finish/u);
       });
-      assert.ok(thrown instanceof Error, failing);
-      assert.match(thrown.message, /^the token was paid for and could not be written to \S+credit-token\.new: it is saved nowhere, and that file holds none of it or a part$/u);
-      assert.equal((thrown.cause as NodeJS.ErrnoException).code, "ENOSPC");
-      assert.ok(!`${thrown.message} ${String(thrown.cause)}`.includes(TOKEN), "the token is in no message");
-      assert.deepEqual(readdirSync(dir), ["credit-token.new"], "nothing took the token file's place");
-      assert.throws(() => place.keep(TOKEN), /already kept or dropped/u);
-      assert.throws(() => reserveTokenFile(file), /is left from a run that did not finish/u);
-    });
+    }
   }
-  // The token is flushed before the rename: after a crash, the token file is the old one or the whole new one.
+  // A close that fails after the flush takes nothing from the token: it is on disk, and takes its place.
+  inFolder((file, dir) => {
+    const closing = closeThenFail(fs.closeSync);
+    const place = reserveTokenFile(file);
+    withFs({ closeSync: closing }, () => place.keep(TOKEN));
+    assert.equal(readFileSync(file, "utf8"), `${TOKEN}\n`);
+    assert.deepEqual(readdirSync(dir), ["credit-token"]);
+  });
+  // Nothing was bought and the close fails: the reserved file still goes, or it would stop the next purchase.
+  inFolder((file, dir) => {
+    const closing = closeThenFail(fs.closeSync);
+    const place = reserveTokenFile(file);
+    withFs({ closeSync: closing }, () => place.drop());
+    assert.deepEqual(readdirSync(dir), []);
+    reserveTokenFile(file).drop();
+  });
+  // The token is written, flushed and its file closed before the rename: after a crash, the token file is the old
+  // one or the whole new one.
   inFolder((file) => {
     const calls: string[] = [];
-    const { fsyncSync, renameSync } = fs;
+    const { writeFileSync: write, fsyncSync: flush, closeSync: closeFd, renameSync: rename } = fs;
     const place = reserveTokenFile(file);
+    let reserved: unknown;
     withFs(
       {
+        writeFileSync: (target, data) => {
+          reserved = target;
+          calls.push("write");
+          write(target, data);
+        },
         fsyncSync: (fd) => {
-          calls.push("fsync");
-          fsyncSync(fd);
+          calls.push(fd === reserved ? "fsync" : "fsync of another file");
+          flush(fd);
+        },
+        closeSync: (fd) => {
+          if (fd === reserved) calls.push("close");
+          closeFd(fd);
         },
         renameSync: (from, to) => {
           calls.push("rename");
-          renameSync(from, to);
+          rename(from, to);
         },
       },
       () => place.keep(TOKEN),
     );
-    assert.deepEqual(calls, ["fsync", "rename"]);
+    assert.equal(typeof reserved, "number", "written to the reserved descriptor");
+    assert.deepEqual(calls, ["write", "fsync", "close", "rename"]);
     assert.equal(readFileSync(file, "utf8"), `${TOKEN}\n`);
   });
 });

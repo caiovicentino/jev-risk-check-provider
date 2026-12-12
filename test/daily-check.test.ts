@@ -213,6 +213,34 @@ test("the watch's line for the feeds workflow: a failure, nothing for a run that
   assert.deepEqual(written, [...new Array(5).fill("${errorText(err)}"), "String(err instanceof Error ? err.message : err)"]);
 });
 
+test("feeds.embedded says what the check said: the case where syncing is not the first step is not told to sync (2026-12-12 review)", async () => {
+  const { embeddedDetail } = await import("../scripts/daily-check.js");
+  const { checkLine, syncPlan } = await import("../scripts/sync-embedded-feeds.js");
+  const now = Date.parse("2026-10-04T00:00:00Z");
+  const published = { publish_date: "2026-10-02", digest: `sha256:${"a".repeat(64)}`, released_at: "2026-10-02T18:00:00.000Z" };
+  const older = checkLine("2026-09-29", syncPlan({ publish_date: "2026-09-29" }, published, now));
+  assert.equal(embeddedDetail(1, `sync-embedded-feeds: ${older}\n`), "the embedded OFAC snapshot (2026-09-29) is older than the published release (2026-10-02): run npx tsx scripts/sync-embedded-feeds.ts and commit (before the next deploy)");
+  // A snapshot rebuilt by hand that may be the newer list: the line that says to publish it first reaches the report whole.
+  const rebuilt = checkLine("2026-10-02", syncPlan({ publish_date: "2026-10-02", digest: `sha256:${"c".repeat(64)}` }, published, now));
+  assert.match(rebuilt, /publish that list first \(gh workflow run feeds\.yml\).* run it with --overwrite$/u);
+  assert.ok(rebuilt.length < 600, "the report's cut takes nothing from it");
+  assert.equal(embeddedDetail(1, `sync-embedded-feeds: ${rebuilt}\n`), `${rebuilt} (before the next deploy)`);
+  // The script's last line of its own is the verdict: a warning of its own before it and another program's line after it are not.
+  const noisy = `sync-embedded-feeds: GH_TOKEN is not a token: ignored\nnpm warn something else\nsync-embedded-feeds: ${older}\n(node:1) Warning: written at exit\n`;
+  assert.equal(embeddedDetail(1, noisy), `${older} (before the next deploy)`);
+  // What the script wrote is cleaned like any text; with nothing from it, the line is the general one.
+  assert.equal(embeddedDetail(1, "sync-embedded-feeds: a\u001b[2Kb\n"), "a [2Kb (before the next deploy)");
+  assert.equal(embeddedDetail(1, `sync-embedded-feeds: ${"a".repeat(700)}\n`), `${"a".repeat(600)} (before the next deploy)`);
+  assert.equal(embeddedDetail(1, "npm warn something else\n"), "the embedded OFAC snapshot is not the published release, or records no release: sync it before the next deploy");
+  assert.equal(embeddedDetail(1, undefined), "the embedded OFAC snapshot is not the published release, or records no release: sync it before the next deploy");
+  for (const status of [2, null, undefined, "1"]) assert.equal(embeddedDetail(status, `sync-embedded-feeds: ${older}\n`), "could not compare the embedded OFAC snapshot");
+  const source = readFileSync(new URL("../scripts/daily-check.ts", import.meta.url), "utf8");
+  assert.match(source, /const failed = err as \{ status\?: unknown; stderr\?: unknown \};\n\s*add\("feeds\.embedded", "warn", embeddedDetail\(failed\.status, failed\.stderr\)\);/u);
+  // The check writes that line under the mark the report looks for.
+  const script = readFileSync(new URL("../scripts/sync-embedded-feeds.ts", import.meta.url), "utf8");
+  assert.ok(script.includes("console.error(`sync-embedded-feeds: ${checkLine(embedded, plan)}`);"));
+});
+
 test("text from others reaches the report without control or bidi characters", async () => {
   const { clean } = await import("../scripts/daily-check.js");
   assert.equal(clean("ok\u001b[2K\u001b[1A FAIL — fixed‮!evil⁦ x\r\ny"), "ok [2K [1A FAIL — fixed !evil x y");
