@@ -34,8 +34,12 @@ export function embeddedStatus(embedded: OfacRelease, published: OfacRelease, no
 
 export type SyncPlan = { action: "nothing" | "record" | "rewrite"; passes: boolean; why: string; first?: string };
 
-/** What to do before the sync with a snapshot that may be the newer list (pure text, for `--check` and for the sync, which writes nothing over one without `--overwrite`). */
-const PUBLISH_FIRST = "when it was rebuilt from an SDN.XML newer than the published one, publish that list first (gh workflow run feeds.yml): the sync writes the published list over it, and a new isolate takes the published one from KV";
+/**
+ * What to do before the sync with a snapshot that may be the newer list (pure text, for `--check` and for the sync, which
+ * writes nothing over one without `--overwrite`). It does not say that the sync writes over it: a plain one does not
+ * (2026-12-13 review).
+ */
+const PUBLISH_FIRST = "when it was rebuilt from an SDN.XML newer than the published one, publish that list first (gh workflow run feeds.yml): until then a new isolate takes the published one from KV over it";
 
 /**
  * What the sync does about the published release, whether `--check` passes, and why (pure). A

@@ -14,12 +14,14 @@
 // was written and could not be flushed may be whole in that file, and its error says that instead;
 // a close that fails stands in for neither, takes nothing from a token that was flushed, and does
 // not keep the reserved file of a purchase that bought nothing (2026-12-12 review).
+// A place is given back once, and never after it was kept: the file of that name may then hold a
+// token that was paid for, or be the reservation of a later run (2026-12-13 review).
 import { closeSync, fsyncSync, lstatSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 
 export type TokenPlace = {
   /** After the purchase: the token is written to the reserved file, which then takes the token file's place. What that file held is kept beside it. */
   keep(token: string): void;
-  /** Nothing was bought: the reserved file goes, and the token file stays as it was. */
+  /** Nothing was bought: the reserved file goes, and the token file stays as it was. A place that was kept or dropped is not dropped again, also when its file could not be removed: the next run says what to do with that file. */
   drop(): void;
 };
 
@@ -95,6 +97,7 @@ export function reserveTokenFile(file: string): TokenPlace {
       }
     },
     drop() {
+      if (!isOpen) throw new Error(`${pending} was already kept or dropped`);
       close();
       unlinkSync(pending);
     },

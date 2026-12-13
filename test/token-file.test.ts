@@ -7,6 +7,7 @@ import fs, { chmodSync, closeSync, existsSync, mkdtempSync, openSync, readdirSyn
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { inspect } from "node:util";
 import { keepWhatWasBought, reserveTokenFile, type TokenPlace } from "../eval/token-file.js";
 
 const TOKEN = `x402c_${"a".repeat(43)}`;
@@ -87,6 +88,8 @@ test("token file: a token that could not take its place stays in the reserved fi
     assert.equal(statSync(`${file}.new`).mode & 0o777, 0o600);
     chmodSync(dir, 0o700);
     assert.throws(() => reserveTokenFile(file), /is left from a run that did not finish/u);
+    // Giving the place back now would remove the token that the error says to move by hand (2026-12-13 review).
+    assert.throws(() => place.drop(), /credit-token\.new was already kept or dropped$/u);
     assert.equal(readFileSync(`${file}.new`, "utf8"), `${TOKEN}\n`, "not written over, not removed");
   });
 });
@@ -116,30 +119,37 @@ test("token file: a token that could not be written or flushed says that it was 
   // A disk that fills between the reservation and the purchase's answer: the raw error read as if nothing had been
   // bought, and the next run called the empty file deletable (2026-12-11 review). A flush that fails leaves the token
   // in the file, so its error does not say that it is saved nowhere; and a close that fails as well stands in for
-  // neither error (2026-12-12 review).
+  // neither error (2026-12-12 review). On a disk where both fail, the write's error is the one given: a flush that
+  // failed after it would say that the file may hold the whole token (2026-12-13 review).
+  const notWritten = /^the token was paid for and could not be written to \S+credit-token\.new: it is saved nowhere, and that file holds none of it or a part$/u;
   const cases = [
-    { step: "writeFileSync", says: /^the token was paid for and could not be written to \S+credit-token\.new: it is saved nowhere, and that file holds none of it or a part$/u, holds: "" },
-    { step: "fsyncSync", says: /^the token was paid for and written to \S+credit-token\.new, and the write could not be flushed to disk: move that file to \S+credit-token by hand when it holds the whole token$/u, holds: `${TOKEN}\n` },
+    { steps: ["writeFileSync"], says: notWritten, holds: "" },
+    { steps: ["fsyncSync"], says: /^the token was paid for and written to \S+credit-token\.new, and the write could not be flushed to disk: move that file to \S+credit-token by hand when it holds the whole token$/u, holds: `${TOKEN}\n` },
+    { steps: ["writeFileSync", "fsyncSync"], says: notWritten, holds: "" },
   ] as const;
-  for (const { step, says, holds } of cases) {
+  for (const { steps, says, holds } of cases) {
     for (const closeFails of [false, true]) {
       inFolder((file, dir) => {
         const closing = closeThenFail(fs.closeSync);
         const place = reserveTokenFile(file);
         let thrown: unknown;
-        withFs({ [step]: failing("ENOSPC"), ...(closeFails ? { closeSync: closing } : {}) }, () => {
+        const failures = Object.fromEntries(steps.map((step, at) => [step, failing(at === 0 ? "ENOSPC" : "EIO")]));
+        withFs({ ...failures, ...(closeFails ? { closeSync: closing } : {}) }, () => {
           try {
             place.keep(TOKEN);
           } catch (err) {
             thrown = err;
           }
         });
-        const what = `${step}${closeFails ? ", and the close fails" : ""}`;
+        const what = `${steps.join(" and ")}${closeFails ? ", and the close fails" : ""}`;
         assert.ok(thrown instanceof Error, what);
         assert.match(thrown.message, says, what);
-        assert.equal((thrown.cause as NodeJS.ErrnoException).code, "ENOSPC", what);
-        assert.ok(!thrown.message.includes(TOKEN), "the token is in no message");
+        assert.equal((thrown.cause as NodeJS.ErrnoException).code, "ENOSPC", `${what}: the cause is the first step that failed`);
+        // eval/security-v5.ts prints the error with its cause.
+        assert.ok(!inspect(thrown, { depth: 8 }).includes(TOKEN), "the token is in no message, and in no cause");
         assert.deepEqual(readdirSync(dir), ["credit-token.new"], "nothing took the token file's place");
+        // The place is not given back either: that would remove a file that may hold the whole token (2026-12-13 review).
+        assert.throws(() => place.drop(), /already kept or dropped/u);
         assert.equal(readFileSync(`${file}.new`, "utf8"), holds, `${what}: the file holds what the error says`);
         assert.throws(() => place.keep(TOKEN), /already kept or dropped/u);
         assert.throws(() => reserveTokenFile(file), /is left from a run that did not finish/u);
@@ -213,7 +223,20 @@ test("token file: a place is used once, and two files moved aside in one millise
     const kept = reserveTokenFile(file);
     kept.keep(TOKEN);
     assert.throws(() => kept.keep("again"), /already kept or dropped/u);
+    assert.throws(() => kept.drop(), /already kept or dropped/u);
     assert.equal(readFileSync(file, "utf8"), `${TOKEN}\n`);
+  });
+  // A place that was given back does not remove the file of that name again: it is another run's reservation by then,
+  // and that run's token would be reported in a file that is gone (2026-12-13 review).
+  inFolder((file, dir) => {
+    const first = reserveTokenFile(file);
+    first.drop();
+    const second = reserveTokenFile(file);
+    assert.throws(() => first.drop(), /credit-token\.new was already kept or dropped$/u);
+    assert.deepEqual(readdirSync(dir), ["credit-token.new"]);
+    second.keep(TOKEN);
+    assert.equal(readFileSync(file, "utf8"), `${TOKEN}\n`);
+    assert.deepEqual(readdirSync(dir), ["credit-token"]);
   });
   inFolder((file, dir) => {
     const now = Date.now;
@@ -289,6 +312,17 @@ test("token file: eval/security-v5.ts buys a pack only with a place for its toke
   // What the purchase returns is the minted token whatever its shape: it was paid for (2026-12-09 review).
   assert.ok(source.includes('        return (typeof bought.json?.token === "string" ? bearerToken(bought.json.token, "the minted token", () => undefined) : undefined) ?? "";\n      });\n'));
   assert.match(source, /if \(blocked\) add\("credits_buy", false, blocked\);\n\s*else if /u);
+  // What stopped the purchase reaches the report whole, also with a token file path of 200 characters: the line for a
+  // reserved file that was left behind ends with when to delete it (2026-12-13 review).
+  const cut = Number(source.match(/blocked = `no pack bought: \$\{String\(err instanceof Error \? err\.message : err\)\.slice\(0, (\d+)\)\}`;/u)?.[1]);
+  inFolder((file) => {
+    writeFileSync(`${file}.new`, "");
+    // The line names the path twice: its length with a path of 200 characters, whatever the length of this folder's.
+    assert.throws(
+      () => reserveTokenFile(file),
+      (err: Error) => err.message.length + 2 * (200 - file.length) <= cut && err.message.endsWith("delete it when it is empty or holds a part of one"),
+    );
+  });
   assert.equal(source.match(/call\("POST", "\/v1\/credits"/gu)?.length, 1, "one place buys a pack");
   assert.equal(source.match(/reserveTokenFile\(|\.keep\(|\.drop\(/gu)?.length, 1, "the place is kept or given back by keepWhatWasBought alone");
   // A token is written into a header and into its hash, nowhere else.

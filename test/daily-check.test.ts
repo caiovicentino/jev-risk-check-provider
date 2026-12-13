@@ -234,6 +234,22 @@ test("feeds.embedded says what the check said: the case where syncing is not the
   assert.equal(embeddedDetail(1, "npm warn something else\n"), "the embedded OFAC snapshot is not the published release, or records no release: sync it before the next deploy");
   assert.equal(embeddedDetail(1, undefined), "the embedded OFAC snapshot is not the published release, or records no release: sync it before the next deploy");
   for (const status of [2, null, undefined, "1"]) assert.equal(embeddedDetail(status, `sync-embedded-feeds: ${older}\n`), "could not compare the embedded OFAC snapshot");
+  // A command that fails carries what it wrote to stderr: without it, the line above would fall back to "sync it" (2026-12-13 review).
+  const { run } = await import("../scripts/daily-check.js");
+  assert.equal(run(process.execPath, ["-e", 'console.log("out"); console.error("not this")']), "out\n");
+  let ended: { status?: unknown; stderr?: unknown } = {};
+  try {
+    run(process.execPath, ["-e", `console.log("sync-embedded-feeds: not the verdict"); console.error(${JSON.stringify(`sync-embedded-feeds: ${rebuilt}`)}); process.exit(1)`]);
+  } catch (err) {
+    ended = err as typeof ended;
+  }
+  assert.equal(embeddedDetail(ended.status, ended.stderr), `${rebuilt} (before the next deploy)`);
+  try {
+    run(process.execPath, ["-e", `console.error(${JSON.stringify(`sync-embedded-feeds: ${older}`)}); process.exit(2)`]);
+  } catch (err) {
+    ended = err as typeof ended;
+  }
+  assert.equal(embeddedDetail(ended.status, ended.stderr), "could not compare the embedded OFAC snapshot");
   const source = readFileSync(new URL("../scripts/daily-check.ts", import.meta.url), "utf8");
   assert.match(source, /const failed = err as \{ status\?: unknown; stderr\?: unknown \};\n\s*add\("feeds\.embedded", "warn", embeddedDetail\(failed\.status, failed\.stderr\)\);/u);
   // The check writes that line under the mark the report looks for.

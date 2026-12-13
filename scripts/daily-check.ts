@@ -321,7 +321,8 @@ const parse = <T>(text: string): T | null => {
   }
 };
 
-function run(cmd: string, args: string[], timeoutMs = 120_000): string {
+/** A command's stdout. One that fails throws with its exit `status` and its `stderr`, which `feeds.embedded` reads its line from. */
+export function run(cmd: string, args: string[], timeoutMs = 120_000): string {
   return execFileSync(cmd, args, { encoding: "utf8", timeout: timeoutMs, stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024 });
 }
 function gh<T>(args: string[]): T {

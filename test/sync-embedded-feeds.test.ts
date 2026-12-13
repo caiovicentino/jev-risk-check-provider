@@ -86,13 +86,18 @@ test("what the sync does and whether the deploy check passes: by the Worker's ru
   assert.match(syncPlan({ publish_date: "2026-10-02", digest: digest("c") }, synced, now).why, /records no release to order the two by/u);
   // It may be OFAC's second publication of that day, rebuilt by hand: the sync would write the first over it, and a new
   // isolate takes the published one from KV. The check says to publish it first, and only then (2026-12-11 review).
-  assert.match(syncPlan({ publish_date: "2026-10-02", digest: digest("c") }, synced, now).first ?? "", /publish that list first \(gh workflow run feeds\.yml\)/u);
+  // It does not say that the sync writes over it: a plain one refuses to, and the line would contradict itself (2026-12-13 review).
+  const publishFirst = "when it was rebuilt from an SDN.XML newer than the published one, publish that list first (gh workflow run feeds.yml): until then a new isolate takes the published one from KV over it";
+  assert.equal(syncPlan({ publish_date: "2026-10-02", digest: digest("c") }, synced, now).first, publishFirst);
   for (const ordered of [syncPlan(synced, { publish_date: "2026-10-02", digest: digest("b"), released_at: "2026-10-02T21:00:00.000Z" }, now), syncPlan({ publish_date: "2026-09-29" }, synced, now), syncPlan({ publish_date: "2026-10-02", digest: digest("a") }, synced, now)]) assert.equal(ordered.first, undefined);
   const script = readFileSync(new URL("../scripts/sync-embedded-feeds.ts", import.meta.url), "utf8");
   assert.ok(script.includes("      console.error(`sync-embedded-feeds: ${checkLine(embedded, plan)}`);\n      process.exit(1);"));
   assert.equal(checkLine("2026-09-29", syncPlan({ publish_date: "2026-09-29" }, synced, now)), "the embedded OFAC snapshot (2026-09-29) is older than the published release (2026-10-02): run npx tsx scripts/sync-embedded-feeds.ts and commit");
   // The plain sync is the step after publishing, and it writes nothing before; `--overwrite` is named only for the other case (2026-12-12 review).
-  assert.match(checkLine("2026-10-02", syncPlan({ publish_date: "2026-10-02", digest: digest("c") }, synced, now)), /^the embedded OFAC snapshot \(2026-10-02\) is not the published release: [^;]*: when it was rebuilt from an SDN\.XML newer than the published one, publish that list first \(gh workflow run feeds\.yml\): [^;]*; then run npx tsx scripts\/sync-embedded-feeds\.ts and commit \(it writes nothing before that list is published\)\. Only when the published list is the newer one, run it with --overwrite$/u);
+  assert.equal(
+    checkLine("2026-10-02", syncPlan({ publish_date: "2026-10-02", digest: digest("c") }, synced, now)),
+    `the embedded OFAC snapshot (2026-10-02) is not the published release: it is another list of the same date, and records no release to order the two by: ${publishFirst}; then run npx tsx scripts/sync-embedded-feeds.ts and commit (it writes nothing before that list is published). Only when the published list is the newer one, run it with --overwrite`,
+  );
   // The sync itself writes nothing over such a snapshot unless it is told to: the runbooks run it before any check (2026-12-12 review).
   const refusal = script.indexOf('  if (plan.first && !process.argv.includes("--overwrite")) {\n    console.error(`sync-embedded-feeds: nothing was written. The embedded OFAC snapshot (${embedded}) is ${plan.why}: ${plan.first}. When the published list is the newer one, run this with --overwrite`);\n    process.exit(1);\n  }\n');
   const main = script.indexOf("async function main()");

@@ -138,7 +138,7 @@ async function main(): Promise<void> {
     if (payFetch && existing && !CREDIT_TOKEN.test(existing)) blocked = `${tokenFile} holds something that is not a credit token: nothing bought; move it away to mint a new token`;
     else if (payFetch && !existing) place = reserveTokenFile(tokenFile);
   } catch (err) {
-    blocked = `no pack bought: ${String(err instanceof Error ? err.message : err).slice(0, 300)}`;
+    blocked = `no pack bought: ${String(err instanceof Error ? err.message : err).slice(0, 600)}`;
   }
   const probeToken = CREDIT_TOKEN.test(existing) ? existing : "";
   const usd = (v: unknown) => (typeof v === "string" && /^\$\d+(\.\d+)?$/.test(v) ? Math.round(Number(v.slice(1)) * 1e6) : Number.NaN);
