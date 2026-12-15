@@ -74,7 +74,7 @@ test("token file: with nowhere to save a token, it says so before anything is pa
   // A reserved file left by a run that could not finish may hold a token: it is not written over.
   inFolder((file) => {
     writeFileSync(`${file}.new`, `${TOKEN}\n`);
-    assert.throws(() => reserveTokenFile(file), /credit-token\.new is left from a run that did not finish: move it to \S+credit-token when it holds a whole token, delete it when it is empty or holds a part of one$/u);
+    assert.throws(() => reserveTokenFile(file), /credit-token\.new is left from a run that did not finish: move it to .+credit-token when it holds a whole token, delete it when it is empty or holds a part of one$/u);
     assert.equal(readFileSync(`${file}.new`, "utf8"), `${TOKEN}\n`);
   });
 });
@@ -83,7 +83,7 @@ test("token file: a token that could not take its place stays in the reserved fi
   inFolder((file, dir) => {
     const place = reserveTokenFile(file);
     chmodSync(dir, 0o500);
-    assert.throws(() => place.keep(TOKEN), /the token was paid for and is in \S+credit-token\.new, which could not take the place of \S+credit-token: move it there by hand/u);
+    assert.throws(() => place.keep(TOKEN), /the token was paid for and is in .+credit-token\.new, which could not take the place of .+credit-token: move it there by hand/u);
     assert.equal(readFileSync(`${file}.new`, "utf8"), `${TOKEN}\n`);
     assert.equal(statSync(`${file}.new`).mode & 0o777, 0o600);
     chmodSync(dir, 0o700);
@@ -121,10 +121,10 @@ test("token file: a token that could not be written or flushed says that it was 
   // in the file, so its error does not say that it is saved nowhere; and a close that fails as well stands in for
   // neither error (2026-12-12 review). On a disk where both fail, the write's error is the one given: a flush that
   // failed after it would say that the file may hold the whole token (2026-12-13 review).
-  const notWritten = /^the token was paid for and could not be written to \S+credit-token\.new: it is saved nowhere, and that file holds none of it or a part$/u;
+  const notWritten = /^the token was paid for and could not be written to .+credit-token\.new: it is saved nowhere, and that file holds none of it or a part$/u;
   const cases = [
     { steps: ["writeFileSync"], says: notWritten, holds: "" },
-    { steps: ["fsyncSync"], says: /^the token was paid for and written to \S+credit-token\.new, and the write could not be flushed to disk: move that file to \S+credit-token by hand when it holds the whole token$/u, holds: `${TOKEN}\n` },
+    { steps: ["fsyncSync"], says: /^the token was paid for and written to .+credit-token\.new, and the write could not be flushed to disk: move that file to .+credit-token by hand when it holds the whole token$/u, holds: `${TOKEN}\n` },
     { steps: ["writeFileSync", "fsyncSync"], says: notWritten, holds: "" },
   ] as const;
   for (const { steps, says, holds } of cases) {
@@ -288,13 +288,17 @@ test("token file: what a purchase returns is kept when it is a token, and its pl
   assert.equal(await keepWhatWasBought(stuck.place, async () => ""), "");
   assert.deepEqual(stuck.calls, ["drop", "drop"]);
   // A keep that fails is not swallowed: the token was paid for.
+  // Its place is not given back either: a failure thrown by the fake's drop would be swallowed, so the calls are counted (2026-12-14 review).
+  const lostCalls: string[] = [];
   const lost: TokenPlace = {
     keep: () => {
+      lostCalls.push("keep");
       throw new Error("move it there by hand");
     },
-    drop: () => assert.fail("not dropped after a purchase"),
+    drop: () => void lostCalls.push("drop"),
   };
   await assert.rejects(keepWhatWasBought(lost, async () => TOKEN), /move it there by hand/u);
+  assert.deepEqual(lostCalls, ["keep"]);
   // With a token to top up there is no place to take.
   assert.equal(await keepWhatWasBought(null, async () => ""), "");
 });

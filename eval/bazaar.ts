@@ -15,7 +15,8 @@ import { buildPayFetch, settlementReceipt } from "./paid-fetch.js";
 const BASE = process.env.X402CHECK_BASE ?? "https://x402check.xyz";
 const PAY_TO = "0xbF88b1F49B5e8Ec386289341c4a5ee00bB0E0178";
 const DISCOVERY = "https://api.cdp.coinbase.com/platform/v2/x402/discovery/resources";
-const POLL_MINUTES = Number(process.env.POLL_MINUTES ?? 10);
+// A listing-only run paid for nothing, so the catalog has nothing new to wait for: it is read once (2026-12-14).
+const POLL_MINUTES = Number(process.env.POLL_MINUTES ?? (process.env.PAY === "none" ? 0 : 10));
 
 type Listed = {
   resource: string;

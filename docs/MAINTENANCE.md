@@ -34,6 +34,8 @@ The lead agent's daily routine for x402check: check production and the repositor
 6. **Act** within the limits below.
 7. **Report.**
 
+**Scratch trees.** A copy of the tree to change (a reviewer's removals, a simulation) and the bundle's `--outdir` are made on the repository's own volume, as a clone that takes no extra space (`cp -cR` on APFS), never as a copy in `/tmp`, and are deleted before the report, with any process left running in them. From 2026-12-12 to 2026-12-14 the runs left their copies in `/private/tmp`, `node_modules` included: 19 GiB in three days on the owner's system disk. Four test children that ignore SIGTERM, left by the runs of 2026-12-10 and 2026-12-11, were still alive on 2026-12-14.
+
 ## What the routine fixes on its own
 
 It follows AGENTS.md and its runbooks (§3.7 payments, §3.8 kit watch, §3.12 attestation key, §3.13 feeds):
