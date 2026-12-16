@@ -74,7 +74,8 @@ test("token file: with nowhere to save a token, it says so before anything is pa
   // A reserved file left by a run that could not finish may hold a token: it is not written over.
   inFolder((file) => {
     writeFileSync(`${file}.new`, `${TOKEN}\n`);
-    assert.throws(() => reserveTokenFile(file), /credit-token\.new is left from a run that did not finish: move it to .+credit-token when it holds a whole token, delete it when it is empty or holds a part of one$/u);
+    // The whole message, with both paths: a pattern for "any path" also took words in a path's place (2026-12-16 review).
+    assert.throws(() => reserveTokenFile(file), { message: `${file}.new is left from a run that did not finish: move it to ${file} when it holds a whole token, delete it when it is empty or holds a part of one` });
     assert.equal(readFileSync(`${file}.new`, "utf8"), `${TOKEN}\n`);
   });
 });
@@ -83,13 +84,13 @@ test("token file: a token that could not take its place stays in the reserved fi
   inFolder((file, dir) => {
     const place = reserveTokenFile(file);
     chmodSync(dir, 0o500);
-    assert.throws(() => place.keep(TOKEN), /the token was paid for and is in .+credit-token\.new, which could not take the place of .+credit-token: move it there by hand/u);
+    assert.throws(() => place.keep(TOKEN), { message: `the token was paid for and is in ${file}.new, which could not take the place of ${file}: move it there by hand` });
     assert.equal(readFileSync(`${file}.new`, "utf8"), `${TOKEN}\n`);
     assert.equal(statSync(`${file}.new`).mode & 0o777, 0o600);
     chmodSync(dir, 0o700);
     assert.throws(() => reserveTokenFile(file), /is left from a run that did not finish/u);
     // Giving the place back now would remove the token that the error says to move by hand (2026-12-13 review).
-    assert.throws(() => place.drop(), /credit-token\.new was already kept or dropped$/u);
+    assert.throws(() => place.drop(), { message: `${file}.new was already kept or dropped` });
     assert.equal(readFileSync(`${file}.new`, "utf8"), `${TOKEN}\n`, "not written over, not removed");
   });
 });
@@ -121,10 +122,11 @@ test("token file: a token that could not be written or flushed says that it was 
   // in the file, so its error does not say that it is saved nowhere; and a close that fails as well stands in for
   // neither error (2026-12-12 review). On a disk where both fail, the write's error is the one given: a flush that
   // failed after it would say that the file may hold the whole token (2026-12-13 review).
-  const notWritten = /^the token was paid for and could not be written to .+credit-token\.new: it is saved nowhere, and that file holds none of it or a part$/u;
+  const notWritten = (file: string): string => `the token was paid for and could not be written to ${file}.new: it is saved nowhere, and that file holds none of it or a part`;
+  const notFlushed = (file: string): string => `the token was paid for and written to ${file}.new, and the write could not be flushed to disk: move that file to ${file} by hand when it holds the whole token`;
   const cases = [
     { steps: ["writeFileSync"], says: notWritten, holds: "" },
-    { steps: ["fsyncSync"], says: /^the token was paid for and written to .+credit-token\.new, and the write could not be flushed to disk: move that file to .+credit-token by hand when it holds the whole token$/u, holds: `${TOKEN}\n` },
+    { steps: ["fsyncSync"], says: notFlushed, holds: `${TOKEN}\n` },
     { steps: ["writeFileSync", "fsyncSync"], says: notWritten, holds: "" },
   ] as const;
   for (const { steps, says, holds } of cases) {
@@ -143,7 +145,7 @@ test("token file: a token that could not be written or flushed says that it was 
         });
         const what = `${steps.join(" and ")}${closeFails ? ", and the close fails" : ""}`;
         assert.ok(thrown instanceof Error, what);
-        assert.match(thrown.message, says, what);
+        assert.equal(thrown.message, says(file), what);
         assert.equal((thrown.cause as NodeJS.ErrnoException).code, "ENOSPC", `${what}: the cause is the first step that failed`);
         // eval/security-v5.ts prints the error with its cause.
         assert.ok(!inspect(thrown, { depth: 8 }).includes(TOKEN), "the token is in no message, and in no cause");
@@ -232,7 +234,7 @@ test("token file: a place is used once, and two files moved aside in one millise
     const first = reserveTokenFile(file);
     first.drop();
     const second = reserveTokenFile(file);
-    assert.throws(() => first.drop(), /credit-token\.new was already kept or dropped$/u);
+    assert.throws(() => first.drop(), { message: `${file}.new was already kept or dropped` });
     assert.deepEqual(readdirSync(dir), ["credit-token.new"]);
     second.keep(TOKEN);
     assert.equal(readFileSync(file, "utf8"), `${TOKEN}\n`);

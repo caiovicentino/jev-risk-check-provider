@@ -7,7 +7,9 @@
 //   PAY=none npx tsx eval/bazaar.ts     # only report the listing (.cache/bazaar-listing.json)
 //
 // Budget: $0.007 (two $0.0035 items). Report: eval/evidence/bazaar-report.json. A listing-only run
-// never overwrites it: the committed report holds the paid transactions EVIDENCE.md cites.
+// never overwrites it: the committed report holds the paid transactions EVIDENCE.md cites. It does not
+// wait either: it reads the catalog once, and a second time before it says NOT LISTED. `POLL_MINUTES=10`
+// makes it read every 30 s for that long, as a paying run does.
 import { mkdirSync, writeFileSync } from "node:fs";
 import { EVAL_EVIDENCE_DIR } from "./harness.js";
 import { buildPayFetch, settlementReceipt } from "./paid-fetch.js";
@@ -15,7 +17,7 @@ import { buildPayFetch, settlementReceipt } from "./paid-fetch.js";
 const BASE = process.env.X402CHECK_BASE ?? "https://x402check.xyz";
 const PAY_TO = "0xbF88b1F49B5e8Ec386289341c4a5ee00bB0E0178";
 const DISCOVERY = "https://api.cdp.coinbase.com/platform/v2/x402/discovery/resources";
-// A listing-only run paid for nothing, so the catalog has nothing new to wait for: it is read once (2026-12-14).
+// A listing-only run paid for nothing, so the catalog has nothing new to wait for (2026-12-14).
 const POLL_MINUTES = Number(process.env.POLL_MINUTES ?? (process.env.PAY === "none" ? 0 : 10));
 
 type Listed = {
@@ -49,7 +51,11 @@ async function listed(): Promise<{ ours: Listed[]; total: number }> {
 const WANT = [`${BASE}/v1/risk-check`, `${BASE}/v1/risk-check/batch`];
 
 async function main(): Promise<void> {
-  const before = (await listed()).ours;
+  // Any PAY other than `none` paid, a typo of it too, and a wait that is not a number never ended (2026-12-16 review).
+  if (process.env.PAY !== undefined && process.env.PAY !== "none") throw new Error(`PAY=${process.env.PAY} is not understood: PAY=none only reads the listing, and a run without PAY pays $0.007`);
+  if (!Number.isFinite(POLL_MINUTES) || POLL_MINUTES < 0) throw new Error(`POLL_MINUTES=${process.env.POLL_MINUTES} is not a number of minutes`);
+  const first = await listed();
+  const before = first.ours;
   console.log(`listed before: ${before.length} ${before.map((i) => i.resource).join(", ")}`);
 
   const sent: Array<Record<string, unknown>> = [];
@@ -75,12 +81,18 @@ async function main(): Promise<void> {
   }
 
   let after = before;
-  let total = 0;
-  const deadline = Date.now() + POLL_MINUTES * 60_000;
-  for (;;) {
-    ({ ours: after, total } = await listed());
-    if (WANT.every((w) => after.some((i) => i.resource === w)) || Date.now() > deadline) break;
-    await new Promise((r) => setTimeout(r, 30_000));
+  let total = first.total;
+  const isAllListed = (): boolean => WANT.every((w) => after.some((i) => i.resource === w));
+  // A run that paid reads the catalog again until both are listed. A listing-only run reads it again only when the
+  // first read missed one: a scan by offset over a catalog that changes can skip an entry, so NOT LISTED is said
+  // after a second read (2026-12-16 review).
+  if (paid.length > 0 || !isAllListed()) {
+    const deadline = Date.now() + POLL_MINUTES * 60_000;
+    for (;;) {
+      ({ ours: after, total } = await listed());
+      if (isAllListed() || Date.now() >= deadline) break;
+      await new Promise((r) => setTimeout(r, 30_000));
+    }
   }
   for (const w of WANT) {
     const e = after.find((i) => i.resource === w);
@@ -101,7 +113,7 @@ async function main(): Promise<void> {
       method: i.extensions?.bazaar?.info?.input?.method ?? null,
       accepts: (i.accepts ?? []).map((a) => ({ network: a.network, amount: a.amount ?? a.maxAmountRequired })),
     })),
-    all_listed: WANT.every((w) => after.some((i) => i.resource === w)),
+    all_listed: isAllListed(),
   };
   const out = process.env.PAY === "none" && !process.env.EVAL_OUT_DIR ? ".cache/bazaar-listing.json" : `${EVAL_EVIDENCE_DIR}/bazaar-report.json`;
   mkdirSync(out.slice(0, out.lastIndexOf("/")), { recursive: true });
