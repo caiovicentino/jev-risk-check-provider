@@ -151,9 +151,10 @@ test("token file: a token that could not be written or flushed says that it was 
         assert.ok(!inspect(thrown, { depth: 8 }).includes(TOKEN), "the token is in no message, and in no cause");
         assert.deepEqual(readdirSync(dir), ["credit-token.new"], "nothing took the token file's place");
         // The place is not given back either: that would remove a file that may hold the whole token (2026-12-13 review).
-        assert.throws(() => place.drop(), /already kept or dropped/u);
+        assert.throws(() => place.drop(), { message: `${file}.new was already kept or dropped` });
         assert.equal(readFileSync(`${file}.new`, "utf8"), holds, `${what}: the file holds what the error says`);
-        assert.throws(() => place.keep(TOKEN), /already kept or dropped/u);
+        // The whole message here too: `keep()` on a used place could name another file with every test passing (2026-12-17 review).
+        assert.throws(() => place.keep(TOKEN), { message: `${file}.new was already kept or dropped` });
         assert.throws(() => reserveTokenFile(file), /is left from a run that did not finish/u);
       });
     }
@@ -216,7 +217,7 @@ test("token file: a place is used once, and two files moved aside in one millise
     // Its file descriptor is closed: a write to that number would land in whatever was opened next.
     const next = openSync(join(dir, "other"), "w");
     try {
-      assert.throws(() => place.keep(TOKEN), /already kept or dropped/u);
+      assert.throws(() => place.keep(TOKEN), { message: `${file}.new was already kept or dropped` });
     } finally {
       closeSync(next);
     }
@@ -224,8 +225,8 @@ test("token file: a place is used once, and two files moved aside in one millise
     assert.equal(readFileSync(join(dir, "other"), "utf8"), "");
     const kept = reserveTokenFile(file);
     kept.keep(TOKEN);
-    assert.throws(() => kept.keep("again"), /already kept or dropped/u);
-    assert.throws(() => kept.drop(), /already kept or dropped/u);
+    assert.throws(() => kept.keep("again"), { message: `${file}.new was already kept or dropped` });
+    assert.throws(() => kept.drop(), { message: `${file}.new was already kept or dropped` });
     assert.equal(readFileSync(file, "utf8"), `${TOKEN}\n`);
   });
   // A place that was given back does not remove the file of that name again: it is another run's reservation by then,
