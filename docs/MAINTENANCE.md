@@ -27,7 +27,7 @@ The lead agent's daily routine for x402check: check production and the repositor
 5. **Weekly, on Mondays:**
    - `EVAL_OUT_DIR=.cache/maintenance/evidence npx tsx eval/guard.ts` is free. Compare its verdicts with `eval/evidence/guard-report.json`.
    - `npx -y @agentcash/discovery@latest discover https://x402check.xyz` must show 3 paid routes and no warnings.
-   - `PAY=none npx tsx eval/bazaar.ts` checks the Bazaar listing and writes `.cache/bazaar-listing.json`.
+   - `PAY=none npx tsx eval/bazaar.ts` checks the Bazaar listing and writes `.cache/bazaar-listing.json` (`bazaar-listing.json` in `EVAL_OUT_DIR` when it is set).
    - Only when the probe payer holds at least $0.15, run the paid suite with `EVAL_OUT_DIR=.cache/maintenance/evidence`:
      - `X402CHECK_BASE=https://x402check.xyz PAY_NETWORK=eip155:8453 npm run security:v5` (about $0.10);
      - `PAY_NETWORK=eip155:8453 npx tsx eval/replay.ts` ($0.0035).

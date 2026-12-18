@@ -7,11 +7,13 @@
 //   PAY=none npx tsx eval/bazaar.ts     # only report the listing (.cache/bazaar-listing.json)
 //
 // Budget: $0.007 (two $0.0035 items). Report: eval/evidence/bazaar-report.json. A listing-only run
-// never overwrites it: the committed report holds the paid transactions EVIDENCE.md cites. It does not
-// wait either: it reads the catalog once, and a second time before it says NOT LISTED. `POLL_MINUTES=10`
-// makes it read again for that long, 30 s after each read ends, as a paying run does.
+// never overwrites it: the committed report holds the paid transactions EVIDENCE.md cites, and that run
+// writes bazaar-listing.json, in `EVAL_OUT_DIR` when it is set. It does not wait either: it reads the
+// catalog once, and a second time before it says NOT LISTED. `POLL_MINUTES=10` (1440 at most) makes it
+// read again for that long, 30 s after each read ends, as a paying run does. A paying run's answer holds
+// only reads made after the payment. The rules are in eval/bazaar-run.ts.
 import { mkdirSync, writeFileSync } from "node:fs";
-import { bazaarRun, joinReads } from "./bazaar-run.js";
+import { bazaarRun, readUntilListed, reportFile } from "./bazaar-run.js";
 import { EVAL_EVIDENCE_DIR } from "./harness.js";
 import { buildPayFetch, settlementReceipt } from "./paid-fetch.js";
 
@@ -78,34 +80,19 @@ async function main(): Promise<void> {
     }
   }
 
-  let after = before;
-  let latest = before;
-  let total = first.total;
-  const isAllListed = (): boolean => WANT.every((w) => after.some((i) => i.resource === w));
-  // A run that paid reads the catalog again until both are listed. A listing-only run reads it again only when the
-  // first read missed one: a scan by offset over a catalog that changes can skip an entry, so NOT LISTED is said
-  // after a second read (2026-12-16 review), and of a route that the read before it missed as well (2026-12-17 review).
-  if (paid.length > 0 || !isAllListed()) {
-    const deadline = Date.now() + run.pollMs;
-    for (;;) {
-      const read = await listed();
-      after = joinReads(latest, read.ours);
-      latest = read.ours;
-      total = read.total;
-      if (isAllListed() || Date.now() >= deadline) break;
-      await new Promise((r) => setTimeout(r, 30_000));
-    }
-  }
+  // When it reads again, and what it joins: readUntilListed (eval/bazaar-run.ts).
+  const result = await readUntilListed({ want: WANT, first, hasPaid: paid.length > 0, pollMs: run.pollMs, read: listed, now: Date.now, sleep: (ms) => new Promise((r) => setTimeout(r, ms)) });
   for (const w of WANT) {
-    const e = after.find((i) => i.resource === w);
+    const e = result.listed.find((i) => i.resource === w);
     console.log(e ? `LISTED ${w} · updated ${e.lastUpdated} · ${e.serviceName} · tags ${JSON.stringify(e.tags)} · icon ${e.iconUrl ? "yes" : "no"} · ${e.accepts?.length} networks · method ${e.extensions?.bazaar?.info?.input?.method ?? "-"}` : `NOT LISTED ${w}`);
   }
   const report = {
     timestamp: new Date().toISOString(),
     base: BASE,
-    catalog_total: total,
+    catalog_total: result.total,
+    catalog_reads: result.reads,
     paid,
-    listed: after.map((i) => ({
+    listed: result.listed.map((i) => ({
       resource: i.resource,
       lastUpdated: i.lastUpdated ?? null,
       serviceName: i.serviceName ?? null,
@@ -115,9 +102,9 @@ async function main(): Promise<void> {
       method: i.extensions?.bazaar?.info?.input?.method ?? null,
       accepts: (i.accepts ?? []).map((a) => ({ network: a.network, amount: a.amount ?? a.maxAmountRequired })),
     })),
-    all_listed: isAllListed(),
+    all_listed: result.isAllListed,
   };
-  const out = !run.isPaying && !process.env.EVAL_OUT_DIR ? ".cache/bazaar-listing.json" : `${EVAL_EVIDENCE_DIR}/bazaar-report.json`;
+  const out = reportFile(run.isPaying, EVAL_EVIDENCE_DIR, process.env.EVAL_OUT_DIR);
   mkdirSync(out.slice(0, out.lastIndexOf("/")), { recursive: true });
   writeFileSync(out, JSON.stringify(report, null, 2));
   if (!report.all_listed) process.exitCode = 1;
