@@ -33,7 +33,7 @@ test("pay_to: wrangler.toml, the Worker's defaults, the guard's trusted payees a
   const sol = /PAY_TO_SOL = "([^"]+)"/.exec(toml)?.[1] as string;
   assert.deepEqual([...X402CHECK_PAY_TO], [evm, sol]);
   for (const a of buildAccepts({})) assert.equal(a.payTo, a.network.startsWith("solana:") ? sol : evm, a.network);
-  assert.ok(read("eval/bazaar.ts").includes(evm));
+  assert.ok(read("eval/bazaar-run.ts").includes(`export const PAY_TO = "${evm}";`));
 });
 
 test("never-flag (src/never-flag.ts): our pay_to, x402's Permit2 proxies and the asset each EVM network is charged in", () => {
