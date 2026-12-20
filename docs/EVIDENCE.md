@@ -572,7 +572,7 @@ PAY_NETWORK=eip155:8453 npm run security:v5    # spends $0.1035: one per-call ch
 PAY_NETWORK=eip155:8453 npx tsx eval/replay.ts # single-use payments: $0.0035 (three copies of one payment, one settles)
 PAY_NETWORK=eip155:8453 npx tsx eval/disconnect.ts --abandon-ms 1500  # a client that leaves mid-check: $0.0035 (the resend settles once)
 npx tsx eval/disconnect.ts --credits --abandon-ms 400                   # the same from prepaid credits: free when the debit is refunded
-PAY=none npx tsx eval/bazaar.ts              # the Bazaar listing, read-only; without PAY=none it pays two checks ($0.007)
+PAY=none npx tsx eval/bazaar.ts              # the Bazaar listing, read-only; with PAY_NETWORK=eip155:8453 in the place of PAY=none it pays two checks ($0.007)
 npx tsx eval/mcp-pay.ts                      # one real payment through x402check_pay, to x402check's own pay_to, a trusted payee not checked ($0.0035)
 npx tsx eval/pay-guard.ts --n 25 --seed 402  # 25 Bazaar payees checked from prepaid credits ($0.025); nothing paid to them
 npx tsx eval/guard-production.ts             # the guard against production, from prepaid credits (~$0.02)

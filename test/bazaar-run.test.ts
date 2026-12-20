@@ -1,12 +1,15 @@
-// eval/bazaar.ts pays only when it was asked to, waits only for a time that ends, says NOT LISTED only of a
-// route that two reads in a row missed, and keeps the report of what it paid (eval/bazaar-run.ts; 2026-12-17,
-// 2026-12-18 and 2026-12-19 reviews). The run is run here whole, with a network, a payer, a clock and a disk
-// of the test's own: nothing is paid and nothing is read or written outside the test.
+// eval/bazaar.ts pays only when it was asked to and only what it means to, waits only for a time that ends,
+// says NOT LISTED only of a route that two reads in a row missed, and keeps the report of what it paid
+// (eval/bazaar-run.ts; 2026-12-17 to 2026-12-20 reviews). The run is run here whole, with a network, a clock
+// and a disk of the test's own, and the payer is the real x402 wrapper over a scheme that signs nothing:
+// nothing is paid and nothing is read or written outside the test.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { bazaar, bazaarRun, joinReads, readCatalog, readUntilListed, reportFile, DISCOVERY, MAX_PAGES, MAX_POLL_MINUTES, PAGE, PAY_TO, READ_PAUSE_MS, SUBJECT } from "../eval/bazaar-run.js";
-import type { CatalogEntry } from "../eval/bazaar-run.js";
+import { wrapFetchWithPayment, x402Client } from "@x402/fetch";
+import { bazaar, bazaarRun, joinReads, readCatalog, readUntilListed, reportFile, runBase, DISCOVERY, MAX_PAGES, MAX_PAYMENT, MAX_POLL_MINUTES, MAX_UNREAD_PER_CENT, PAGE, PAY_NETWORK, PAY_TO, READ_PAUSE_MS, SUBJECT } from "../eval/bazaar-run.js";
+import type { CatalogEntry, PayFetch } from "../eval/bazaar-run.js";
+import { settlementReceipt } from "../eval/paid-fetch.js";
 
 const CHECK = "https://x402check.xyz/v1/risk-check";
 const BATCH = "https://x402check.xyz/v1/risk-check/batch";
@@ -157,8 +160,22 @@ test("bazaar run: a listing-only run writes a file that is not the committed rep
   assert.equal(reportFile(false, ".cache/maintenance/evidence", ".cache/maintenance/evidence"), ".cache/maintenance/evidence/bazaar-listing.json");
   // PAY=none EVAL_OUT_DIR=eval/evidence wrote over the report of the paid transactions.
   assert.equal(reportFile(false, "eval/evidence", "eval/evidence"), "eval/evidence/bazaar-listing.json");
+  // So did a paying run that failed: its report is beside the committed one. A listing-only run has one file.
+  assert.equal(reportFile(true, "eval/evidence", undefined, true), "eval/evidence/bazaar-report-failed.json");
+  assert.equal(reportFile(true, "", "", true), "eval/evidence/bazaar-report-failed.json");
+  assert.equal(reportFile(false, "eval/evidence", "eval/evidence", true), "eval/evidence/bazaar-listing.json");
 });
 
+const NOT_ORIGINS = ["", " ", "x402check.xyz", "https://", "https://x402check.xyz/", "https://x402check.xyz/v1", "https://x402check.xyz?x=1", "https://x402check.xyz#x", "https://x402check.xyz:443", "HTTPS://x402check.xyz", "https://X402check.xyz", " https://x402check.xyz", "https://x402check.xyz ", "https://user@x402check.xyz", "ftp://x402check.xyz", "file:///tmp"];
+
+test("bazaar run: the deployment is an origin, written as the catalog writes it", () => {
+  assert.equal(runBase(undefined), "https://x402check.xyz");
+  for (const origin of ["https://x402check.xyz", "https://staging.x402check.xyz", "http://localhost:8799", "http://127.0.0.1:8799"]) assert.equal(runBase(origin), origin);
+  // With a slash at its end the run paid //v1/risk-check and waited for routes that no entry matches.
+  for (const value of NOT_ORIGINS) {
+    assert.throws(() => runBase(value), { message: `X402CHECK_BASE=${value} is not an origin such as https://x402check.xyz, with no path and no slash at its end` }, JSON.stringify(value));
+  }
+});
 
 const b64 = (value: unknown): string => Buffer.from(JSON.stringify(value)).toString("base64");
 
@@ -200,40 +217,88 @@ const pages =
     page({ items: all.slice(offset, offset + limit), pagination: { limit, offset, total: all.length }, x402Version: 2 });
 const unavailable: Page = () => page({}, 503);
 
+/** An option that the server offers for a paid call. */
+type Ask = { network: string; amount: string; payTo: string };
+const BASE_ASK: Ask = { network: "eip155:8453", amount: "3500", payTo: PAY_TO };
+const SOLANA_ASK: Ask = { network: "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp", amount: "3500", payTo: "SolanaPayToOfTheTest" };
+const SIGNATURE = "0xSIGNATURE-OF-THE-TEST";
+const USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+
+type World = {
+  /**
+   * The answer to each signed payment, in turn: a transaction (HTTP 200 with its receipt), null (200 with
+   * no receipt), an HTTP status with no receipt, a status with a receipt, or a failure after the payment left.
+   */
+  receipts?: Array<string | number | null | Error | { status: number; transaction: string }>;
+  /** What the server offers to each unsigned call, in turn (the last one again after that); null asks for no payment. */
+  asks?: Array<Ask[] | null>;
+  /** The method of the `bazaar` extension that the server declares to each unsigned call (the last one again after that); null declares none. */
+  declares?: Array<string | null>;
+  /** The networks that the payer signs for. eval/paid-fetch.ts signs for Solana unless PAY_NETWORK says eip155. */
+  payerSigns?: "eip155:*" | "solana:*";
+  /** A payer of the test's own in the wrapper's place: it sends this payment at once, as a URL and an init object. */
+  signs?: { payment: unknown };
+  mkdir?: Error;
+  payer?: Error;
+  write?: Error;
+};
+
+const nth = <T>(list: readonly T[], n: number): T | undefined => list[Math.min(n, list.length - 1)];
+
 /**
  * Everything a run touches, with the order in which it touched it. `reads` answers each read of the
- * catalog in turn (the last one again after that) and a page takes a second of the clock; `receipts`
- * answers each paid call with a transaction, with none, with an HTTP status that is not a payment's, or
- * with a failure after the signed payment left.
+ * catalog in turn (the last one again after that); a read is one event, at its first page, and takes a
+ * second of the clock. The payer is
+ * the real x402 wrapper: it sends each call unsigned, and signs what the server's 402 offers.
  */
-function world(reads: Page[], o: { receipts?: Array<string | number | null | Error>; carriesBazaar?: boolean; mkdir?: Error; payer?: Error } = {}) {
+function world(reads: Page[], o: World = {}) {
   const events: string[] = [];
   const logs: string[] = [];
   const files = new Map<string, string>();
   let clock = Date.UTC(2026, 11, 19, 12, 0, 0);
   let read = 0;
+  let asked = 0;
   let payments = 0;
-  const network: typeof fetch = async (input) => {
+  const network: typeof fetch = async (input, init) => {
     const url = input instanceof Request ? input.url : String(input);
     if (url.startsWith(`${DISCOVERY}?`)) {
       const query = new URL(url).searchParams;
       const offset = Number(query.get("offset"));
-      if (offset === 0) read += 1;
-      events.push(`catalog read ${read} offset ${offset}`);
-      clock += 1000;
+      if (offset === 0) {
+        read += 1;
+        events.push(`catalog read ${read} offset 0`);
+        clock += 1000;
+      }
       const answer = reads[Math.min(read, reads.length) - 1];
       if (answer === undefined) throw new Error("the test's catalog has no read");
       return answer(offset, Number(query.get("limit")));
     }
-    if (input instanceof Request && input.headers.has("payment-signature")) {
-      events.push(`paid ${input.method} ${url} ${await input.text()}`);
-      const receipt = (o.receipts ?? ["0xaa", "0xbb"])[payments];
-      payments += 1;
-      if (receipt instanceof Error) throw receipt;
-      if (typeof receipt === "number") return new Response("{}", { status: receipt });
-      return new Response("{}", { status: 200, headers: receipt == null ? {} : { "payment-response": b64({ success: true, transaction: receipt }) } });
+    const request = input instanceof Request ? input : new Request(input, init);
+    const call = `${request.method} ${url} ${request.headers.get("content-type")} ${await request.clone().text()}`;
+    if (!request.headers.has("payment-signature")) {
+      const ask = nth(o.asks ?? [[SOLANA_ASK, BASE_ASK]], asked);
+      const method = nth(o.declares ?? ["POST"], asked);
+      asked += 1;
+      events.push(`asked ${call}`);
+      if (ask === undefined) throw new Error("the test's server has no answer");
+      if (ask === null) return new Response("{}", { status: 200 });
+      const required = {
+        x402Version: 2,
+        error: "payment required",
+        resource: { url, description: "risk check", mimeType: "application/json" },
+        accepts: ask.map((a) => ({ scheme: "exact", ...a, asset: USDC, maxTimeoutSeconds: 60, extra: {} })),
+        ...(method == null ? {} : { extensions: { bazaar: { info: { input: { type: "http", method } }, schema: {} } } }),
+      };
+      return new Response("{}", { status: 402, headers: { "PAYMENT-REQUIRED": b64(required) } });
     }
-    throw new Error(`the test's network has no ${url} without a payment`);
+    events.push(`paid ${call}`);
+    const receipt = (o.receipts ?? ["0xaa", "0xbb"])[payments];
+    payments += 1;
+    if (receipt instanceof Error) throw receipt;
+    if (typeof receipt === "number") return new Response("{}", { status: receipt });
+    if (receipt == null) return new Response("{}", { status: 200 });
+    const { status, transaction } = typeof receipt === "string" ? { status: 200, transaction: receipt } : receipt;
+    return new Response("{}", { status, headers: { "PAYMENT-RESPONSE": b64({ success: status === 200, transaction, network: "eip155:8453", payer: "0xpayer" }) } });
   };
   return {
     events,
@@ -248,16 +313,25 @@ function world(reads: Page[], o: { receipts?: Array<string | number | null | Err
         buildPayFetch: async (baseFetch) => {
           events.push("payer built");
           if (o.payer) throw o.payer;
-          return (input, init) => {
-            const headers = new Headers(init?.headers);
-            headers.set("payment-signature", b64(o.carriesBazaar === false ? { x402Version: 2 } : { x402Version: 2, extensions: { bazaar: { info: { input: { method: "POST" } } } } }));
-            return baseFetch(new Request(input, { ...init, headers }));
-          };
+          if (o.signs) {
+            const { payment } = o.signs;
+            return (input, init) => {
+              const headers = new Headers(init?.headers);
+              headers.set("payment-signature", b64(payment));
+              return baseFetch(input, { ...init, headers });
+            };
+          }
+          // As eval/paid-fetch.ts builds it, with a scheme that signs nothing in the place of the payer's key.
+          const client = new x402Client();
+          client.setSpendControls({ maxAmountPerPayment: "$1" });
+          client.register(o.payerSigns ?? "eip155:*", {
+            scheme: "exact",
+            findDefaultAsset: (asset) => (asset === USDC ? { asset, decimals: 6, symbol: "USDC" } : undefined),
+            createPaymentPayload: async (x402Version) => ({ x402Version, payload: { signature: SIGNATURE } }),
+          });
+          return wrapFetchWithPayment(baseFetch, client) as PayFetch;
         },
-        settlementReceipt: (headers) => {
-          const raw = headers.get("payment-response");
-          return raw === null ? null : (JSON.parse(Buffer.from(raw, "base64").toString("utf8")) as { transaction?: string });
-        },
+        settlementReceipt,
         now: () => clock,
         sleep: async (ms) => {
           events.push(`sleep ${ms}`);
@@ -272,14 +346,21 @@ function world(reads: Page[], o: { receipts?: Array<string | number | null | Err
         },
         write: (file, text) => {
           events.push(`write ${file}`);
+          if (o.write) throw o.write;
           files.set(file, text);
         },
       }),
   };
 }
 
-const PAID_CHECK = `paid POST ${CHECK} ${JSON.stringify(SUBJECT)}`;
-const PAID_BATCH = `paid POST ${BATCH} ${JSON.stringify({ requests: [SUBJECT] })}`;
+const call = (route: string, body: unknown): string => `POST ${route} application/json ${JSON.stringify(body)}`;
+const ASKED_CHECK = `asked ${call(CHECK, SUBJECT)}`;
+const PAID_CHECK = `paid ${call(CHECK, SUBJECT)}`;
+const ASKED_BATCH = `asked ${call(BATCH, { requests: [SUBJECT] })}`;
+const PAID_BATCH = `paid ${call(BATCH, { requests: [SUBJECT] })}`;
+const PAYMENTS = [ASKED_CHECK, PAID_CHECK, ASKED_BATCH, PAID_BATCH];
+const REPORT = "eval/evidence/bazaar-report.json";
+const FAILED = "eval/evidence/bazaar-report-failed.json";
 const both = pages([entry(CHECK), ...filler(3), entry(BATCH)]);
 
 test("bazaar: a listing-only run builds no payer, reads once when both routes are listed and twice before NOT LISTED, and writes bazaar-listing.json", async () => {
@@ -308,12 +389,19 @@ test("bazaar: a listing-only run builds no payer, reads once when both routes ar
   const other = world([pages([entry(CHECK), entry(`${local}/v1/risk-check/batch`), entry(`${local}/v1/risk-check`)])]);
   assert.equal(await other.run({ PAY: "none", X402CHECK_BASE: local }), 0);
   assert.deepEqual(other.report(".cache/bazaar-listing.json"), { ...report, base: local, catalog_total: 3, listed: [reported(`${local}/v1/risk-check/batch`), reported(`${local}/v1/risk-check`)] });
+
+  // A file that cannot be written ends it with the error: it paid nothing, and prints no report.
+  const readOnly = world([both], { write: new Error("EACCES: permission denied, open '.cache/bazaar-listing.json'") });
+  await assert.rejects(readOnly.run({ PAY: "none" }), { message: "EACCES: permission denied, open '.cache/bazaar-listing.json'" });
+  assert.deepEqual(readOnly.logs, listed.logs);
 });
 
-test("bazaar: a PAY or a POLL_MINUTES that is not understood stops the run before it makes a folder, reads or pays", async () => {
-  for (const env of [{ PAY: "yes" }, { PAY: "" }, { PAY: "NONE" }, { PAY: "none", POLL_MINUTES: "abc" }, { POLL_MINUTES: "" }, { POLL_MINUTES: "0x10" }, { POLL_MINUTES: "1441" }] as Array<Record<string, string>>) {
+test("bazaar: a PAY, a POLL_MINUTES or an X402CHECK_BASE that is not understood stops the run before it makes a folder, reads or pays", async () => {
+  const refusals: Array<Record<string, string>> = [{ PAY: "yes" }, { PAY: "" }, { PAY: "NONE" }, { PAY: "none", POLL_MINUTES: "abc" }, { POLL_MINUTES: "" }, { POLL_MINUTES: "0x10" }, { POLL_MINUTES: "1441" }];
+  for (const X402CHECK_BASE of NOT_ORIGINS) refusals.push({ X402CHECK_BASE }, { PAY: "none", X402CHECK_BASE });
+  for (const env of refusals) {
     const refused = world([both]);
-    await assert.rejects(refused.run(env), /^Error: (PAY=.* is not understood|POLL_MINUTES=.* is not a number of minutes)/u, JSON.stringify(env));
+    await assert.rejects(refused.run(env), /^Error: (PAY=.* is not understood|POLL_MINUTES=.* is not a number of minutes|X402CHECK_BASE=.* is not an origin)/u, JSON.stringify(env));
     assert.deepEqual([refused.events, refused.logs, refused.files.size], [[], [], 0], JSON.stringify(env));
   }
 });
@@ -322,7 +410,7 @@ test("bazaar: a paying run pays one check and a batch of one item, after its fol
   assert.deepEqual(SUBJECT, { wallet: "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045", chain: "base" });
   const paying = world([both]);
   assert.equal(await paying.run({}), 0);
-  assert.deepEqual(paying.events, ["mkdir eval/evidence", "catalog read 1 offset 0", "payer built", PAID_CHECK, PAID_BATCH, "catalog read 2 offset 0", "write eval/evidence/bazaar-report.json"]);
+  assert.deepEqual(paying.events, ["mkdir eval/evidence", "catalog read 1 offset 0", "payer built", ...PAYMENTS, "catalog read 2 offset 0", `write ${REPORT}`]);
   assert.deepEqual(paying.logs, [
     `listed before: 2 ${CHECK}, ${BATCH}`,
     "paid /v1/risk-check: HTTP 200, tx 0xaa; payment carried bazaar: true (method POST)",
@@ -335,12 +423,14 @@ test("bazaar: a paying run pays one check and a batch of one item, after its fol
     { path: "/v1/risk-check/batch", status: 200, transaction: "0xbb", payment_carried_bazaar: true },
   ];
   const report = { timestamp: "2026-12-19T12:00:02.000Z", base: "https://x402check.xyz", catalog_total: 5, catalog_reads: 2, payments_sent: 2, paid, listed: [reported(CHECK), reported(BATCH)], all_listed: true, error: null };
-  assert.equal(paying.files.get("eval/evidence/bazaar-report.json"), JSON.stringify(report, null, 2));
+  assert.equal(paying.files.get(REPORT), JSON.stringify(report, null, 2));
+  // Nothing of what the payer signed is printed or written.
+  assert.ok(![...paying.logs, ...paying.files.values()].some((text) => text.includes(SIGNATURE)));
 
   // Both were listed before the payments and the catalog has neither after them: two reads say so, with no wait.
   const dropped = world([both, pages([])]);
   assert.equal(await dropped.run({ POLL_MINUTES: "0", EVAL_OUT_DIR: ".cache/maintenance/evidence" }), 1);
-  assert.deepEqual(dropped.events, ["mkdir .cache/maintenance/evidence", "catalog read 1 offset 0", "payer built", PAID_CHECK, PAID_BATCH, "catalog read 2 offset 0", "sleep 30000", "catalog read 3 offset 0", "write .cache/maintenance/evidence/bazaar-report.json"]);
+  assert.deepEqual(dropped.events, ["mkdir .cache/maintenance/evidence", "catalog read 1 offset 0", "payer built", ...PAYMENTS, "catalog read 2 offset 0", "sleep 30000", "catalog read 3 offset 0", "write .cache/maintenance/evidence/bazaar-report.json"]);
   assert.deepEqual(dropped.logs.slice(3), [`NOT LISTED ${CHECK}`, `NOT LISTED ${BATCH}`]);
   assert.deepEqual(dropped.report(".cache/maintenance/evidence/bazaar-report.json"), { ...report, timestamp: "2026-12-19T12:00:33.000Z", catalog_total: 0, catalog_reads: 3, listed: [], all_listed: false });
 
@@ -350,7 +440,47 @@ test("bazaar: a paying run pays one check and a batch of one item, after its fol
   assert.equal(unlisted.events[0], "mkdir eval/evidence");
   assert.equal(unlisted.events.filter((e) => e.startsWith("catalog read")).length, 22);
   assert.equal(unlisted.events.filter((e) => e === "sleep 30000").length, 20);
-  assert.equal(unlisted.events.at(-1), "write eval/evidence/bazaar-report.json");
+  assert.equal(unlisted.events.at(-1), `write ${REPORT}`);
+
+  // Another deployment is paid at its own routes, and they are the ones read.
+  const local = "http://localhost:8799";
+  const other = world([pages([entry(`${local}/v1/risk-check`), entry(`${local}/v1/risk-check/batch`), entry(CHECK), entry(BATCH)])]);
+  assert.equal(await other.run({ X402CHECK_BASE: local }), 0);
+  assert.deepEqual(
+    other.events.filter((e) => e.startsWith("paid ")),
+    [`paid ${call(`${local}/v1/risk-check`, SUBJECT)}`, `paid ${call(`${local}/v1/risk-check/batch`, { requests: [SUBJECT] })}`],
+  );
+  assert.deepEqual(other.report(REPORT), { ...report, base: local, catalog_total: 4, listed: [reported(`${local}/v1/risk-check`), reported(`${local}/v1/risk-check/batch`)] });
+
+  // Each payment is reported with the extension that it carried itself, not the other's.
+  for (const declares of [
+    ["POST", null],
+    [null, "GET"],
+  ]) {
+    const mixed = world([both], { declares });
+    assert.equal(await mixed.run({}), 0);
+    assert.deepEqual(
+      mixed.logs.slice(1, 3),
+      ["/v1/risk-check", "/v1/risk-check/batch"].map((path, i) => `paid ${path}: HTTP 200, tx ${i === 0 ? "0xaa" : "0xbb"}; payment carried bazaar: ${declares[i] !== null} (method ${declares[i] ?? "-"})`),
+    );
+    assert.deepEqual(mixed.report(REPORT), { ...report, paid: paid.map((p, i) => ({ ...p, payment_carried_bazaar: declares[i] !== null })) });
+  }
+});
+
+test("bazaar: each page of the catalog has 30 s to answer, and each paid call 60 s", async () => {
+  const limits: number[] = [];
+  const timeout = AbortSignal.timeout;
+  AbortSignal.timeout = (ms) => {
+    limits.push(ms);
+    return timeout.call(AbortSignal, ms);
+  };
+  try {
+    assert.equal(await world([pages([...filler(1000), entry(CHECK), entry(BATCH)])]).run({}), 0);
+  } finally {
+    AbortSignal.timeout = timeout;
+  }
+  // Each read is three pages: 1000 entries, 2, and the empty one that ends it.
+  assert.deepEqual(limits, [30_000, 30_000, 30_000, 60_000, 60_000, 30_000, 30_000, 30_000]);
 });
 
 test("bazaar: a paying run that cannot make its folder, read the catalog or build its payer pays nothing and writes nothing", async () => {
@@ -373,64 +503,152 @@ test("bazaar: a paying run that cannot make its folder, read the catalog or buil
   assert.deepEqual([folder.files.size, catalogDown.files.size, payer.files.size, listing.files.size], [0, 0, 0, 0]);
 });
 
-test("bazaar: once a payment was sent the run ends with its report, and a read that failed or a payment without its transaction is status 1", async () => {
+test("bazaar: a signed payment that is not one item's price at most, on Base, to our address, is not sent", async () => {
+  assert.deepEqual([PAY_NETWORK, MAX_PAYMENT], ["eip155:8453", 3500n]);
+  const notSent = (a: Ask): string => `the payer signed ${a.amount} on ${a.network} to ${a.payTo}, and a payment of this run is 3500 at most on eip155:8453 to ${PAY_TO}: it was not sent (run it with PAY_NETWORK=eip155:8453)`;
+  const beforeAnyPayment = ["mkdir eval/evidence", "catalog read 1 offset 0", "payer built", ASKED_CHECK];
+
+  // A run without PAY_NETWORK=eip155:8453 has a payer that signs for Solana: the server offers it, and CDP does not settle it.
+  const solana = world([both], { payerSigns: "solana:*" });
+  await assert.rejects(solana.run({}), { message: notSent(SOLANA_ASK) });
+  assert.deepEqual([solana.events, solana.files.size], [beforeAnyPayment, 0]);
+
+  // A server that asks more than an item's price, for another address or on another network.
+  for (const ask of [
+    { ...BASE_ASK, amount: "3501" },
+    { ...BASE_ASK, amount: "1000000" },
+    { ...BASE_ASK, payTo: "0x0000000000000000000000000000000000000001" },
+    { ...BASE_ASK, payTo: PAY_TO.toLowerCase() },
+    { ...BASE_ASK, network: "eip155:137" },
+  ]) {
+    const asking = world([both], { asks: [[ask]] });
+    await assert.rejects(asking.run({}), { message: notSent(ask) }, JSON.stringify(ask));
+    assert.deepEqual([asking.events, asking.files.size], [beforeAnyPayment, 0], JSON.stringify(ask));
+  }
+  // Less than the price is paid.
+  assert.equal(await world([both], { asks: [[{ ...BASE_ASK, amount: "3499" }]] }).run({}), 0);
+
+  // The second payment is the one refused: the first was sent, so the run ends with its report.
+  const twice = { ...BASE_ASK, amount: "7000" };
+  const second = world([both], { asks: [[BASE_ASK], [twice]] });
+  assert.equal(await second.run({}), 1);
+  assert.deepEqual(second.events, ["mkdir eval/evidence", "catalog read 1 offset 0", "payer built", ASKED_CHECK, PAID_CHECK, ASKED_BATCH, `write ${FAILED}`]);
+  assert.deepEqual(second.report(FAILED), {
+    timestamp: "2026-12-19T12:00:01.000Z",
+    base: "https://x402check.xyz",
+    catalog_total: 5,
+    catalog_reads: 1,
+    payments_sent: 1,
+    paid: [{ path: "/v1/risk-check", status: 200, transaction: "0xaa", payment_carried_bazaar: true }],
+    listed: [],
+    all_listed: false,
+    error: notSent(twice),
+  });
+
+  // A payer that hands the fetch a URL and an init object is read as well, and a payment that does not say what it pays is not sent.
+  const unreadable: unknown[] = [null, 7, {}, { accepted: null }, { accepted: {} }, { accepted: { ...BASE_ASK, amount: 3500 } }];
+  for (const amount of ["", " ", "abc", "-1", "+1", "0x10", "1e3", "3500.0", " 3500", "3500 ", "٣٥٠٠"]) unreadable.push({ accepted: { ...BASE_ASK, amount } });
+  for (const payment of unreadable) {
+    const hand = world([both], { signs: { payment } });
+    await assert.rejects(hand.run({}), /^Error: the payer signed .*: it was not sent/u, JSON.stringify(payment));
+    assert.deepEqual([hand.events, hand.files.size], [beforeAnyPayment.slice(0, 3), 0], JSON.stringify(payment));
+  }
+  const hand = world([both], { signs: { payment: { accepted: { ...BASE_ASK, amount: "0" }, extensions: { bazaar: { info: { input: { method: "PUT" } } } } } } });
+  assert.equal(await hand.run({}), 0);
+  assert.deepEqual(hand.events, ["mkdir eval/evidence", "catalog read 1 offset 0", "payer built", PAID_CHECK, PAID_BATCH, "catalog read 2 offset 0", `write ${REPORT}`]);
+  assert.equal(hand.logs[1], "paid /v1/risk-check: HTTP 200, tx 0xaa; payment carried bazaar: true (method PUT)");
+  assert.equal((hand.report(REPORT) as { payments_sent: number }).payments_sent, 2);
+});
+
+test("bazaar: once a payment was sent the run ends with its report, and a read that failed or a payment that did not settle is status 1 and bazaar-report-failed.json", async () => {
   const paid = [
     { path: "/v1/risk-check", status: 200, transaction: "0xaa", payment_carried_bazaar: true },
     { path: "/v1/risk-check/batch", status: 200, transaction: "0xbb", payment_carried_bazaar: true },
   ];
   const base = { base: "https://x402check.xyz", payments_sent: 2, paid };
+  const bothListed = { timestamp: "2026-12-19T12:00:02.000Z", base: "https://x402check.xyz", catalog_total: 5, catalog_reads: 2, payments_sent: 2, paid, listed: [reported(CHECK), reported(BATCH)], all_listed: true, error: null };
 
   // The first read after the payments fails: the transactions are in the report, and nothing is said to be listed.
   const down = world([both, unavailable]);
   assert.equal(await down.run({}), 1);
-  assert.deepEqual(down.events, ["mkdir eval/evidence", "catalog read 1 offset 0", "payer built", PAID_CHECK, PAID_BATCH, "catalog read 2 offset 0", "write eval/evidence/bazaar-report.json"]);
+  assert.deepEqual(down.events, ["mkdir eval/evidence", "catalog read 1 offset 0", "payer built", ...PAYMENTS, "catalog read 2 offset 0", `write ${FAILED}`]);
   assert.deepEqual(down.logs.slice(3), [`NOT READ ${CHECK}: discovery HTTP 503`, `NOT READ ${BATCH}: discovery HTTP 503`]);
-  assert.deepEqual(down.report("eval/evidence/bazaar-report.json"), { timestamp: "2026-12-19T12:00:02.000Z", ...base, catalog_total: 5, catalog_reads: 1, listed: [], all_listed: false, error: "discovery HTTP 503" });
+  assert.deepEqual(down.report(FAILED), { timestamp: "2026-12-19T12:00:02.000Z", ...base, catalog_total: 5, catalog_reads: 1, listed: [], all_listed: false, error: "discovery HTTP 503" });
+  // The committed report is not written over by a run that failed.
+  assert.deepEqual([...down.files.keys()], [FAILED]);
 
   // A later read fails: the reads that ended are counted, and the route that one of them had is not reported.
   const later = world([both, pages([entry(CHECK)]), unavailable]);
   assert.equal(await later.run({}), 1);
-  assert.deepEqual(later.events.slice(5), ["catalog read 2 offset 0", "sleep 30000", "catalog read 3 offset 0", "write eval/evidence/bazaar-report.json"]);
-  assert.deepEqual(later.report("eval/evidence/bazaar-report.json"), { timestamp: "2026-12-19T12:00:33.000Z", ...base, catalog_total: 5, catalog_reads: 2, listed: [], all_listed: false, error: "discovery HTTP 503" });
+  assert.deepEqual(later.events.slice(7), ["catalog read 2 offset 0", "sleep 30000", "catalog read 3 offset 0", `write ${FAILED}`]);
+  assert.deepEqual(later.report(FAILED), { timestamp: "2026-12-19T12:00:33.000Z", ...base, catalog_total: 5, catalog_reads: 2, listed: [], all_listed: false, error: "discovery HTTP 503" });
 
   // A payment that came back without a settlement transaction: both routes are listed, and the status is still 1.
   const unsettled = world([both], { receipts: ["0xaa", null] });
   assert.equal(await unsettled.run({}), 1);
   assert.equal(unsettled.logs[2], "paid /v1/risk-check/batch: HTTP 200, tx none; payment carried bazaar: true (method POST)");
-  assert.deepEqual(unsettled.report("eval/evidence/bazaar-report.json"), { timestamp: "2026-12-19T12:00:02.000Z", ...base, paid: [paid[0], { ...paid[1], transaction: null }], catalog_total: 5, catalog_reads: 2, listed: [reported(CHECK), reported(BATCH)], all_listed: true, error: null });
+  assert.deepEqual(unsettled.report(FAILED), { ...bothListed, paid: [paid[0], { ...paid[1], transaction: null }] });
+  assert.deepEqual([...unsettled.files.keys()], [FAILED]);
+
+  // A settlement that failed has a receipt with an empty transaction, and an answer that is not 200 is no verdict paid for.
+  const failed = world([both], { receipts: ["0xaa", { status: 402, transaction: "" }] });
+  assert.equal(await failed.run({}), 1);
+  assert.equal(failed.logs[2], "paid /v1/risk-check/batch: HTTP 402, tx none; payment carried bazaar: true (method POST)");
+  assert.deepEqual(failed.report(FAILED), { ...bothListed, paid: [paid[0], { ...paid[1], status: 402, transaction: null }] });
+  const broken = world([both], { receipts: [{ status: 500, transaction: "0xaa" }, "0xbb"] });
+  assert.equal(await broken.run({}), 1);
+  assert.deepEqual(broken.report(FAILED), { ...bothListed, paid: [{ ...paid[0], status: 500 }, paid[1]] });
 
   // The second payment was sent and its answer never came: the first one's transaction is kept, and two were sent.
   const lost = world([both], { receipts: ["0xaa", new Error("The operation was aborted due to timeout")] });
   assert.equal(await lost.run({}), 1);
-  assert.deepEqual(lost.events, ["mkdir eval/evidence", "catalog read 1 offset 0", "payer built", PAID_CHECK, PAID_BATCH, "write eval/evidence/bazaar-report.json"]);
-  assert.deepEqual(lost.report("eval/evidence/bazaar-report.json"), { timestamp: "2026-12-19T12:00:01.000Z", ...base, paid: [paid[0]], catalog_total: 5, catalog_reads: 1, listed: [], all_listed: false, error: "The operation was aborted due to timeout" });
+  assert.deepEqual(lost.events, ["mkdir eval/evidence", "catalog read 1 offset 0", "payer built", ...PAYMENTS, `write ${FAILED}`]);
+  assert.deepEqual(lost.report(FAILED), { timestamp: "2026-12-19T12:00:01.000Z", ...base, paid: [paid[0]], catalog_total: 5, catalog_reads: 1, listed: [], all_listed: false, error: "The operation was aborted due to timeout" });
 
   // So was the first, and nothing came back: the report says that one was sent, and the second is not tried.
   const unanswered = world([both], { receipts: [new Error("fetch failed")] });
   assert.equal(await unanswered.run({}), 1);
-  assert.deepEqual(unanswered.events, ["mkdir eval/evidence", "catalog read 1 offset 0", "payer built", PAID_CHECK, "write eval/evidence/bazaar-report.json"]);
-  assert.deepEqual(unanswered.report("eval/evidence/bazaar-report.json"), { timestamp: "2026-12-19T12:00:01.000Z", ...base, payments_sent: 1, paid: [], catalog_total: 5, catalog_reads: 1, listed: [], all_listed: false, error: "fetch failed" });
+  assert.deepEqual(unanswered.events, ["mkdir eval/evidence", "catalog read 1 offset 0", "payer built", ASKED_CHECK, PAID_CHECK, `write ${FAILED}`]);
+  assert.deepEqual(unanswered.report(FAILED), { timestamp: "2026-12-19T12:00:01.000Z", ...base, payments_sent: 1, paid: [], catalog_total: 5, catalog_reads: 1, listed: [], all_listed: false, error: "fetch failed" });
 
   // A payment that was refused and payments that did not carry the extension are reported as they were.
-  const refused = world([both], { receipts: ["0xaa", 402], carriesBazaar: false });
+  const refused = world([both], { receipts: ["0xaa", 402], declares: [null] });
   assert.equal(await refused.run({}), 1);
   assert.deepEqual(refused.logs.slice(1, 3), [
     "paid /v1/risk-check: HTTP 200, tx 0xaa; payment carried bazaar: false (method -)",
     "paid /v1/risk-check/batch: HTTP 402, tx none; payment carried bazaar: false (method -)",
   ]);
-  assert.deepEqual(refused.report("eval/evidence/bazaar-report.json"), {
-    timestamp: "2026-12-19T12:00:02.000Z",
-    ...base,
+  assert.deepEqual(refused.report(FAILED), {
+    ...bothListed,
     paid: [
       { ...paid[0], payment_carried_bazaar: false },
       { path: "/v1/risk-check/batch", status: 402, transaction: null, payment_carried_bazaar: false },
     ],
-    catalog_total: 5,
-    catalog_reads: 2,
-    listed: [reported(CHECK), reported(BATCH)],
-    all_listed: true,
-    error: null,
   });
+
+  // A first payment that was refused does not stop the second.
+  const firstRefused = world([both], { receipts: [402, "0xbb"] });
+  assert.equal(await firstRefused.run({}), 1);
+  assert.deepEqual(firstRefused.events, ["mkdir eval/evidence", "catalog read 1 offset 0", "payer built", ...PAYMENTS, "catalog read 2 offset 0", `write ${FAILED}`]);
+  assert.deepEqual(firstRefused.report(FAILED), { ...bothListed, paid: [{ ...paid[0], status: 402, transaction: null }, { ...paid[1], transaction: "0xbb" }] });
+
+  // A server that asks for no payment was paid nothing: no payment was sent, and the run is not one whose payments settled.
+  const free = world([both], { asks: [null] });
+  assert.equal(await free.run({}), 1);
+  assert.deepEqual(free.events, ["mkdir eval/evidence", "catalog read 1 offset 0", "payer built", ASKED_CHECK, ASKED_BATCH, "catalog read 2 offset 0", `write ${FAILED}`]);
+  assert.deepEqual(free.report(FAILED), { ...bothListed, payments_sent: 0, paid: paid.map((p) => ({ ...p, transaction: null, payment_carried_bazaar: false })) });
+
+  // An option of our entry that is null is reported as an option that says nothing.
+  const holed = world([pages([{ ...entry(CHECK), accepts: [null, { network: "eip155:8453", amount: "3500", payTo: PAY_TO }] }, entry(BATCH)])]);
+  assert.equal(await holed.run({}), 0);
+  assert.deepEqual(holed.report(REPORT), { ...bothListed, catalog_total: 2, listed: [{ ...reported(CHECK), accepts: [{}, { network: "eip155:8453", amount: "3500" }] }, reported(BATCH)] });
+
+  // The report's file cannot be written: the report of what was paid is printed, and the run ends with the file's error.
+  const readOnly = world([both], { write: new Error("EACCES: permission denied, open 'eval/evidence/bazaar-report.json'") });
+  await assert.rejects(readOnly.run({}), { message: "EACCES: permission denied, open 'eval/evidence/bazaar-report.json'" });
+  assert.deepEqual(readOnly.events.slice(-2), ["catalog read 2 offset 0", `write ${REPORT}`]);
+  assert.equal(readOnly.logs.length, 6);
+  assert.equal(readOnly.logs[5], JSON.stringify(bothListed, null, 2));
 });
 
 test("bazaar: the catalog is read to its last page, ours are the routes under the base that pay our address, and a page that is not the catalog's is an error", async () => {
@@ -455,29 +673,52 @@ test("bazaar: the catalog is read to its last page, ours are the routes under th
     entry("https://x402check.xyz"),
     null,
     { resource: BATCH },
+    { resource: BATCH, accepts: [null] },
+    { resource: BATCH, accepts: [{ payTo: 7 }] } as unknown as CatalogEntry,
     { accepts: [{ payTo: PAY_TO }] } as unknown as CatalogEntry,
   ];
-  const all = [...filler(2000), entry(CHECK), entry(BATCH), ...decoys, ...filler(494)];
-  assert.deepEqual(await reader(pages(all)), { ours: [entry(CHECK), entry(BATCH)], total: 2502 });
-  assert.deepEqual(requests, ["?limit=1000&offset=0", "?limit=1000&offset=1000", "?limit=1000&offset=2000"]);
-  // A last page that is full is followed by an empty one.
+  // Ours with an option that is null before the one that pays us, which has our address in lower case.
+  const holed: CatalogEntry = { resource: BATCH, accepts: [null, { payTo: PAY_TO.toLowerCase() }] };
+  const all = [...filler(2000), entry(CHECK), holed, ...decoys, ...filler(492)];
+  assert.deepEqual(await reader(pages(all)), { ours: [entry(CHECK), holed], total: 2502 });
+  // The catalog ends at an empty page.
+  assert.deepEqual(requests, ["?limit=1000&offset=0", "?limit=1000&offset=1000", "?limit=1000&offset=2000", "?limit=1000&offset=2502"]);
   assert.deepEqual(await reader(pages(filler(2000))), { ours: [], total: 2000 });
   assert.deepEqual(requests, ["?limit=1000&offset=0", "?limit=1000&offset=1000", "?limit=1000&offset=2000"]);
   assert.deepEqual(await reader(pages([])), { ours: [], total: 0 });
-  // An answer with no total ends at its short page.
-  assert.deepEqual(await reader((offset) => page({ items: offset === 0 ? [entry(CHECK)] : [] })), { ours: [entry(CHECK)], total: 0 });
+  assert.deepEqual(requests, ["?limit=1000&offset=0"]);
+  // An answer with no total is read to its empty page as well.
+  assert.deepEqual(await reader((offset) => page({ items: all.slice(offset, offset + 1000) })), { ours: [entry(CHECK), holed], total: 0 });
+  // The next page starts after the entries that this one gave. An API that gives 100 entries a page where
+  // 1000 were asked for: our routes, at 2000 and 2001, were never read.
+  assert.deepEqual(await reader((offset) => page({ items: all.slice(offset, offset + 100), pagination: { total: all.length } })), { ours: [entry(CHECK), holed], total: 2502 });
+  assert.deepEqual([requests.length, requests[1], requests.at(-1)], [27, "?limit=1000&offset=100", "?limit=1000&offset=2502"]);
+  // One that gives more than it was asked for: no entry is read twice.
+  assert.deepEqual(await reader((offset) => page({ items: all.slice(offset, offset + 2100), pagination: { total: all.length } })), { ours: [entry(CHECK), holed], total: 2502 });
+  assert.deepEqual(requests, ["?limit=1000&offset=0", "?limit=1000&offset=2100", "?limit=1000&offset=2502"]);
+  // The total counts entries that no page returns: 9 of 53,580 on 2026-12-20, and a short page that did
+  // not reach the total was an error. Up to 1% of the total may be missing.
+  assert.equal(MAX_UNREAD_PER_CENT, 1);
+  const short = (entries: number, total: number) => reader((offset) => page({ items: all.slice(offset, Math.min(offset + 1000, entries)), pagination: { total } }));
+  assert.deepEqual(await short(2502, 2511), { ours: [entry(CHECK), holed], total: 2511 });
+  assert.deepEqual(await short(990, 1000), { ours: [], total: 1000 });
+  // More than the total is not an error either: the catalog grew while it was read.
+  assert.deepEqual(await short(2502, 2400), { ours: [entry(CHECK), holed], total: 2400 });
 
   await assert.rejects(reader(unavailable), { message: "discovery HTTP 503" });
   for (const body of [{}, null, { items: "none" }, { items: null, pagination: { total: 0 } }]) {
     await assert.rejects(reader(() => page(body)), { message: "discovery: the page at offset 0 has no items" }, JSON.stringify(body));
   }
   await assert.rejects(reader((offset, limit) => (offset === 0 ? pages(all)(offset, limit) : page({ pagination: { total: all.length } }))), { message: "discovery: the page at offset 1000 has no items" });
-  // An API that gives 100 entries a page where 1000 were asked for: our routes, at 2000 and 2001, were never read.
-  await assert.rejects(reader((offset) => page({ items: all.slice(offset, offset + 100), pagination: { total: all.length } })), { message: "discovery: the page at offset 0 has 100 items of the 1000 asked for, and the catalog has 2502" });
-  assert.deepEqual(requests, ["?limit=1000&offset=0"]);
-  // An API that ignores the offset never gives a short page.
+  // A scan that was cut short: an empty page where the catalog has more than 1% left.
+  await assert.rejects(short(989, 1000), { message: "discovery: the scan ended after 989 entries, and the catalog has 1000" });
+  await assert.rejects(short(1000, 2502), { message: "discovery: the scan ended after 1000 entries, and the catalog has 2502" });
+  assert.deepEqual(requests, ["?limit=1000&offset=0", "?limit=1000&offset=1000"]);
+  // The total is the one that the last answer carries.
+  await assert.rejects(reader((offset) => page({ items: all.slice(offset, Math.min(offset + 1000, 2400)), pagination: { total: offset === 0 ? 2400 : 2502 } })), { message: "discovery: the scan ended after 2400 entries, and the catalog has 2502" });
+  // An API that ignores the offset never gives an empty page.
   const full = JSON.stringify({ items: Array.from({ length: 1000 }, () => ({ resource: "https://other.example/r" })), pagination: { total: 1000 } });
-  await assert.rejects(reader(() => new Response(full)), { message: "discovery: the catalog does not end in 1000 pages of 1000" });
+  await assert.rejects(reader(() => new Response(full)), { message: "discovery: the catalog does not end in 1000 pages" });
   assert.equal(requests.length, 1000);
 });
 
@@ -516,7 +757,11 @@ test("bazaar: eval/bazaar.ts is its header and the run given the real network, p
   // comment that hides or holds code included, is a change that this test is told about.
   assert.ok(header > 0);
   assert.equal(lines.slice(header).join("\n"), WIRING);
-  // The run is given its environment by this file only, and reads no other.
+  // The run is given its environment by this file. What follows looks for the names by which a module
+  // reaches its process or loads another one, in the run's code: a check of names and not a proof
+  // (2026-12-20 review). No comment of that file is followed by code on its line, so a comment line
+  // that is left out here holds no code.
   const run = readFileSync(new URL("../eval/bazaar-run.ts", import.meta.url), "utf8");
-  assert.ok(!/\bprocess\b|\bglobalThis\b|\bimport\b|\brequire\b|\beval\s*\(/u.test(run.replace(/^\s*(\/\/|\/?\*).*$/gmu, "")));
+  assert.ok(!/\*\/[^\n]*\S/u.test(run));
+  assert.ok(!/\bprocess\b|\bglobalThis\b|\bimport\b|\brequire\b|\bFunction\b|\bconstructor\b|\beval\s*\(/u.test(run.replace(/^\s*(\/\/|\/?\*).*$/gmu, "")));
 });
