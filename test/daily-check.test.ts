@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert";
 import { readFileSync } from "node:fs";
-import { challengeCheck, cpuCheck, feedsRunCheck, statusChecks, type Check, type State, type Status } from "../scripts/daily-check.js";
+import { challengeCheck, cpuCheck, feedsRunCheck, statusChecks, verificationCheck, type Check, type State, type Status } from "../scripts/daily-check.js";
 
 const SOL = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp";
 const route = (network: string, margin: number | null, extra: Record<string, unknown> = {}) => ({ network, facilitator: "cdp", transfer_method: "eip3009", margin_usd: margin, margin_pct: margin === null ? null : Math.round(margin * 100000) / 10, offered: true, ...extra });
@@ -210,7 +210,7 @@ test("the watch's line for the feeds workflow: a failure, nothing for a run that
   assert.equal(source.match(/err instanceof Error \? err\.message : err/gu)?.length, 1, "errors reach a report line through errorText");
   // Every place that writes a caught error into text does it through errorText, whatever the spelling (2026-12-10 review).
   const written = [...(source.match(/\$\{[^}]*\berr\b[^}]*\}/gu) ?? []), ...(source.match(/String\([^)]*\berr\b[^)]*\)/gu) ?? [])];
-  assert.deepEqual(written, [...new Array(5).fill("${errorText(err)}"), "String(err instanceof Error ? err.message : err)"]);
+  assert.deepEqual(written, [...new Array(6).fill("${errorText(err)}"), "String(err instanceof Error ? err.message : err)"]);
 });
 
 test("feeds.embedded says what the check said: the case where syncing is not the first step is not told to sync (2026-12-12 review)", async () => {
@@ -266,4 +266,25 @@ test("text from others reaches the report without control or bidi characters", a
   assert.equal(clean(`thanks${tags} for\u00AD the\uFE0F fix`), "thanks for the fix");
   // An emoji at the cut goes whole, not half (2026-11-07 review).
   assert.equal(clean(`${"a".repeat(239)}😀 more`), "a".repeat(239));
+});
+
+test("contract verification's sources: Blockscout closed warns while Sourcify answers, and a chain with neither fails (2026-12-20)", () => {
+  const both = { blockscout: true, sourcify: true };
+  const closed = { blockscout: false, sourcify: true };
+  const open = { "eip155:1": both, "eip155:8453": both, "eip155:137": both, "eip155:10": both, "eip155:42161": both };
+  assert.deepEqual(verificationCheck(open), { id: "contract_verification", level: "ok", detail: "Blockscout and Sourcify answer for ethereum, base, polygon, optimism, arbitrum" });
+  // 2026-12-21: the four hosts behind a Cloudflare challenge, Optimism's open.
+  assert.deepEqual(verificationCheck({ ...open, "eip155:1": closed, "eip155:8453": closed, "eip155:137": closed, "eip155:42161": closed }), {
+    id: "contract_verification",
+    level: "warn",
+    detail: "Blockscout gives no answer for ethereum, base, polygon, arbitrum, Sourcify does: a verified contract that Sourcify does not hold is reviewed there, and so is a proxy known only by its implementation",
+  });
+  assert.deepEqual(verificationCheck({ ...open, "eip155:10": { blockscout: true, sourcify: false } }), { id: "contract_verification", level: "warn", detail: "Sourcify gives no answer for optimism: nothing stands in for Blockscout there" });
+  assert.deepEqual(verificationCheck({ ...open, "eip155:1": closed, "eip155:8453": { blockscout: false, sourcify: false }, "eip155:10": { blockscout: true, sourcify: false } }), {
+    id: "contract_verification",
+    level: "fail",
+    detail: "neither Blockscout nor Sourcify answers for base: every grant to a contract there is reviewed; Blockscout gives no answer for ethereum, Sourcify does: a verified contract that Sourcify does not hold is reviewed there, and so is a proxy known only by its implementation; Sourcify gives no answer for optimism: nothing stands in for Blockscout there",
+  });
+  assert.equal(verificationCheck({ "eip155:1": { blockscout: false, sourcify: false } }).level, "fail");
+  assert.deepEqual(verificationCheck({}), { id: "contract_verification", level: "fail", detail: "no chain was asked" });
 });

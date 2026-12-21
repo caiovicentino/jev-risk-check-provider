@@ -5,6 +5,7 @@
 //   model canary, feeds, kit-watch coverage against the last run) and the unpaid black box (the
 //   402 challenge against the offered routes and the price table, 405/422 paths, HTTPS, security
 //   headers, identity and discovery documents);
+// - the two sources of contract verification, asked from here about a contract both hold;
 // - GitHub: CI on main, the feeds workflow, CodeQL and Dependabot alerts, open PRs, the release of
 //   the deployed version, and new comments in the upstream threads AGENTS.md §2.6 follows;
 // - money: new settlement records (KV `st:*`) with the payer read on-chain, outside payments with
@@ -25,6 +26,7 @@ import { NETWORK_PRICES } from "../deploy/pricing.js";
 import { RPC_ENDPOINTS } from "../src/rpc.js";
 import { SOLANA_MAINNET } from "../src/chains.js";
 import { artifactDigest } from "../src/sanctions.js";
+import { BLOCKSCOUT_HOSTS, SOURCIFY_HOST, createContractIntel } from "../src/contract-intel.js";
 import { bearerToken } from "./bearer.js";
 
 const PRODUCTION = "https://x402check.xyz";
@@ -188,6 +190,48 @@ export function statusChecks(status: Status, prev: State | null, published?: Pub
   return out;
 }
 
+/** Uniswap's Permit2: one address on the five chains, verified on each chain's Blockscout and held by Sourcify (read 2026-12-21). */
+const VERIFIED_EVERYWHERE = "0x000000000022D473030F116dDEE9F6B43aC78BA3";
+export type VerificationSources = Record<string, { blockscout: boolean; sourcify: boolean }>;
+
+/**
+ * Contract verification's two sources (src/contract-intel.ts), each asked alone about a contract
+ * both hold (pure, given the answers). /status only says the lookups are on. On 2026-12-20
+ * Blockscout began to answer programs with a Cloudflare challenge on four chains: every grant to a
+ * contract came back "review", no check said so, and it was found a day later by an evaluation
+ * that read nothing. With Blockscout closed, Sourcify's "verified" is what is left: a warning. A
+ * chain where neither answers fails, in the watch too.
+ *
+ * Asked from this machine, not from the Worker: a source closed to one and open to the other is
+ * not seen (on 2026-12-21 a Worker in the same account got the same answers).
+ */
+export function verificationCheck(sources: VerificationSources): Check {
+  const id = "contract_verification";
+  const chains = Object.keys(sources);
+  const names = (list: string[]) => list.map(short).join(", ");
+  const neither = chains.filter((c) => !sources[c]?.blockscout && !sources[c]?.sourcify);
+  const sourcifyOnly = chains.filter((c) => !sources[c]?.blockscout && sources[c]?.sourcify);
+  const blockscoutOnly = chains.filter((c) => sources[c]?.blockscout && !sources[c]?.sourcify);
+  if (!chains.length) return { id, level: "fail", detail: "no chain was asked" };
+  const parts: string[] = [];
+  if (neither.length) parts.push(`neither Blockscout nor Sourcify answers for ${names(neither)}: every grant to a contract there is reviewed`);
+  if (sourcifyOnly.length) parts.push(`Blockscout gives no answer for ${names(sourcifyOnly)}, Sourcify does: a verified contract that Sourcify does not hold is reviewed there, and so is a proxy known only by its implementation`);
+  if (blockscoutOnly.length) parts.push(`Sourcify gives no answer for ${names(blockscoutOnly)}: nothing stands in for Blockscout there`);
+  if (!parts.length) return { id, level: "ok", detail: `Blockscout and Sourcify answer for ${names(chains)}` };
+  return { id, level: neither.length ? "fail" : "warn", detail: parts.join("; ") };
+}
+
+/** Each source alone, through the Worker's own lookup: Blockscout with Sourcify off, then Sourcify with Blockscout's answer refused. */
+async function verificationSources(): Promise<VerificationSources> {
+  const blockscout = createContractIntel({ sourcifyHost: null, timeoutMs: 8000 });
+  const sourcify = createContractIntel({ timeoutMs: 8000, fetchImpl: ((input: string | URL | Request, init?: RequestInit) => (new URL(String(input)).hostname === SOURCIFY_HOST ? fetch(input, init) : Promise.resolve(new Response(null, { status: 503 })))) as typeof fetch });
+  const entries = await Promise.all(Object.keys(BLOCKSCOUT_HOSTS).map(async (chain) => {
+    const [a, b] = await Promise.all([blockscout(VERIFIED_EVERYWHERE, chain), sourcify(VERIFIED_EVERYWHERE, chain)]);
+    return [chain, { blockscout: a.verified === true, sourcify: b.verified === true }] as const;
+  }));
+  return Object.fromEntries(entries);
+}
+
 type Accept = { network: string; amount: string; extra?: Record<string, unknown> };
 
 /** The unpaid 402 challenge must list exactly the offered networks, at the table's prices (pure). */
@@ -304,7 +348,7 @@ export function clean(text: string, max = 240): string {
 }
 
 function short(network: string): string {
-  return ({ "eip155:1": "ethereum", "eip155:8453": "base", "eip155:137": "polygon", "eip155:42161": "arbitrum", "eip155:43114": "avalanche", "eip155:143": "monad", "eip155:1329": "sei", [SOLANA_MAINNET]: "solana" } as Record<string, string>)[network] ?? network;
+  return ({ "eip155:1": "ethereum", "eip155:8453": "base", "eip155:137": "polygon", "eip155:10": "optimism", "eip155:42161": "arbitrum", "eip155:43114": "avalanche", "eip155:143": "monad", "eip155:1329": "sei", [SOLANA_MAINNET]: "solana" } as Record<string, string>)[network] ?? network;
 }
 
 // --- I/O ----------------------------------------------------------------------------------
@@ -456,6 +500,12 @@ async function main(): Promise<void> {
     } catch (err) {
       failing.push(`production — check could not run: ${errorText(err)}`);
     }
+    try {
+      const verification = verificationCheck(await verificationSources());
+      if (verification.level === "fail") failing.push(`${verification.id} — ${verification.detail}`);
+    } catch (err) {
+      console.log(`WARN  contract_verification — check could not run: ${errorText(err)}`);
+    }
     const feeds = feedsWatch(feedsRuns, Date.now());
     if (feeds.fail) failing.push(feeds.fail);
     if (feeds.warn) console.log(`WARN  ${feeds.warn}`);
@@ -517,6 +567,10 @@ async function main(): Promise<void> {
     checks.push(...statusChecks(status, prev, published));
     next.kit_watch = Object.fromEntries(Object.entries(status.data.kit_watch.chains ?? {}).map(([c, v]) => [c, { gaps: v.gaps, ...(v.unbroken_since !== undefined ? { unbroken_since: v.unbroken_since } : {}) }]));
   }
+
+  await guard("contract_verification", async () => {
+    checks.push(verificationCheck(await verificationSources()));
+  });
 
   // --- the unpaid black box ---
   await guard("blackbox", async () => {

@@ -14,7 +14,7 @@ import { GRANTING_INTERACTIONS, type Answer, type Evidence, type KitWatchEvidenc
 
 export const PROVIDER_DID_PREFIX = "did:web:";
 export const ATTESTATION_TTL_MS = 60 * 60 * 1000;
-export const PROVIDER_VERSION = "0.6.33";
+export const PROVIDER_VERSION = "0.6.34";
 
 export type ProviderConfig = {
   host: string;
@@ -156,7 +156,7 @@ export function discoveryDocument(host: string, pricing?: PricingInfo, kid = "je
       ofac_sdn: `${sanctionsListMeta().source} (published ${sanctionsListMeta().publish_date}, ${sanctionsListMeta().addresses} digital currency addresses; direct listing only)`,
       onchain: "public JSON-RPC: EVM eth_getCode/eth_getTransactionCount/eth_getBalance; Solana getAccountInfo/getSignaturesForAddress",
       simulation: "eth_simulateV1 with traceTransfers on public RPCs with fallbacks (Ethereum, Base, Polygon, Arbitrum, Optimism, BSC)",
-      contract_verification: "Blockscout API v2 (source verification status)",
+      contract_verification: "Blockscout API v2, and Sourcify API v2 when Blockscout gives no answer (source verification status)",
       drainer_code_fingerprints: "sha256 of metadata-stripped logic code of contracts listed by Forta labelled-datasets (MIT) and ScamSniffer; token, NFT, proxy and tiny code is never fingerprinted",
       kit_watch: "x402check's own scan of every Ethereum and Base block: EIP-7702 delegations to address-poisoning executors and to sweepers that forward what a wallet receives, and new contracts in drainer-kit families (exact or template fingerprint). Families are seeded from Forta, ScamSniffer and public exposures and grow by observed behaviour; the watchlist is private",
       model: `TypeSafe Jev System One, question set ${QUESTION_SET_VERSION}`,

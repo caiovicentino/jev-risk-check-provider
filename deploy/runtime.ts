@@ -77,7 +77,7 @@ export type WorkerEnv = {
   SIMULATION?: string;
   /** JSON map {caip2: rpcUrl} overriding the simulation RPCs (must serve eth_simulateV1). */
   SIMULATION_RPC_URLS?: string;
-  /** "off" disables contract verification lookups (Blockscout). */
+  /** "off" disables contract verification lookups (Blockscout, Sourcify). */
   CONTRACT_INTEL?: string;
   /** Base URL of the published feeds (MetaMask, OFAC) for runtime refresh; "off" keeps the embedded snapshot. */
   FEEDS_URL?: string;

@@ -5,8 +5,10 @@
 // - REAL transactions that victims sent to ScamSniffer-listed drainer contracts on Ethereum;
 // - REAL recent transactions to well-known contracts (routers, lending, WETH, Lido, Seaport,
 //   USDC and USDT transfers).
-// Each one is re-fetched by hash and handed to the guard as the signature request an agent's
-// account would make. The guard decodes it (the counterparty inside the calldata), checks it
+// Each one is re-fetched by hash (from Blockscout, or from a public RPC when Blockscout gives no
+// answer: eval/guard-cases.ts) and handed to the guard as the signature request an agent's
+// account would make. A run that could read fewer than 90% of them writes no report and fails.
+// The guard decodes it (the counterparty inside the calldata), checks it
 // against the REAL provider in process, verifies the ES256 attestation and its binding to
 // the request, and decides.
 //
@@ -30,12 +32,13 @@ import { createContractIntel } from "../src/contract-intel.js";
 import { createOnchainLookup } from "../src/onchain.js";
 import { loadFeedsFromDisk } from "../src/feeds-node.js";
 import type { Answer } from "../src/types.js";
+import { READ_ENDPOINTS } from "../src/rpc.js";
 import { numberFlag } from "./flags.js";
+import { fetchTx, requireCases } from "./guard-cases.js";
 import { EVAL_EVIDENCE_DIR } from "./harness.js";
 import { redactScamSniffer, scamSnifferOnly } from "./redact.js";
 import { wilson } from "./stats.js";
 
-const BS = "https://eth.blockscout.com/api/v2";
 const CONCURRENCY = numberFlag("concurrency", 4);
 const NEUTRAL: Record<string, Answer> = {
   known_threat: { type: "noul", noul: 0.02 },
@@ -62,27 +65,6 @@ type Row = SampleRow & {
   reason: string | null;
 };
 const EMPTY = { action: null, code: null, counterparty: null, interaction: null, tier: null, score: null, categories: [] as string[], simulation: null, findings: [] as string[], reason: null };
-type Tx = { from: string; to: string; value: string; input: string };
-
-async function fetchTx(hash: string): Promise<Tx | null> {
-  for (let attempt = 0; attempt < 4; attempt++) {
-    try {
-      const res = await fetch(`${BS}/transactions/${hash}`, { headers: { accept: "application/json", "user-agent": "x402check-eval/guard" }, signal: AbortSignal.timeout(20000) });
-      if (res.status === 429) {
-        await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
-        continue;
-      }
-      if (!res.ok) return null;
-      const t = (await res.json()) as { from?: { hash: string }; to?: { hash: string } | null; value?: string; raw_input?: string };
-      if (!t.from || !t.to) return null;
-      return { from: t.from.hash, to: t.to.hash, value: t.value ?? "0", input: t.raw_input ?? "0x" };
-    } catch {
-      await new Promise((r) => setTimeout(r, 800));
-    }
-  }
-  return null;
-}
-
 async function pool<T, R>(items: T[], n: number, fn: (x: T, i: number) => Promise<R>): Promise<R[]> {
   const out: R[] = new Array(items.length);
   let i = 0;
@@ -118,9 +100,10 @@ async function main(): Promise<void> {
     handler(new Request(url, { method: init?.method ?? "GET", headers: init?.headers ?? {}, ...(init?.body !== undefined ? { body: init.body } : {}) }));
   const guard = createGuard({ fetch: inProcess as never, timeoutMs: 60_000, pinnedKeys: [await jwkThumbprint(keyPair.publicJwk)] });
 
+  const cases = { fetch, rpcUrls: READ_ENDPOINTS["eip155:1"] ?? [], sleep: (ms: number) => new Promise<void>((r) => setTimeout(r, ms)) };
   const started = Date.now();
   const rows: Row[] = await pool(sim.sample, CONCURRENCY, async (s, i): Promise<Row> => {
-    const tx = await fetchTx(s.tx);
+    const tx = await fetchTx(s.tx, cases);
     if (!tx) return { ...s, ...EMPTY, fetched: false };
     let verdict: GuardVerdict;
     try {
@@ -146,6 +129,8 @@ async function main(): Promise<void> {
       reason: verdict.reasons[0]?.slice(0, 160) ?? null,
     };
   });
+
+  requireCases(rows.filter((r) => r.fetched).length, rows.length);
 
   const summarize = (label: "drainer" | "legit") => {
     const g = rows.filter((r) => r.label === label && r.fetched);

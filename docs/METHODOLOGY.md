@@ -64,6 +64,7 @@ Evidence is collected by the provider itself. Nothing the caller asserts counts 
      - the native value sent to the called address.
 8. **Contract verification** (`src/contract-intel.ts`).
    - **Source:** Blockscout source-verification status. "Not verified" is cached for 10 minutes; "verified" for 24 hours.
+   - **When Blockscout gives no answer** (since 2026-12-20 its hosts for Ethereum, Base, Polygon and Arbitrum answer a program with a Cloudflare challenge): Sourcify is asked, and only its "verified" is taken. It holds fewer contracts than an explorer and does not resolve a proxy for a contract it does not hold, so a contract it does not hold is unknown (review), never "not verified".
    - **When:** only when the user grants a contract control over assets, when assets are parked in a contract, or when a contract forwards them to an undisclosed wallet.
    - **Proxies and delegated accounts:** an exact forwarding proxy (Safe, EIP-1167, minimal EIP-1967) and a delegated account are judged by the code they run, because fresh Safes are unverified on explorers while their singleton is verified.
 9. **Model** (TypeSafe Jev, question set `jev-wallet-risk/v6`). Typed questions over the state: the provider's checks, the caller's assertions labelled as such, and the content the agent acted on. The model is the only layer that reads `context`, and it is where manipulation such as injected instructions is detected.
@@ -142,7 +143,7 @@ A verifier that checks only the signature accepts a genuine verdict issued for s
 | Forta labelled datasets (phishing contracts created since 2021) | MIT | embedded fingerprint set | static 2023 dataset |
 | Kit watch (x402check's own scan of Ethereum and Base) | the provider's own data; the seeded families are partly derived from ScamSniffer (GPL-3.0) | operator KV only | every minute (Worker cron); families seeded by `scripts/kit-catalog.ts` and `scripts/kit-registry.ts --upload`, backfill with `scripts/hunt-kits.ts` |
 | On-chain state, simulation | — | public JSON-RPC with a fallback endpoint per chain (simulation: Ethereum, Base, Polygon, Arbitrum, Optimism, BSC; on-chain facts also Avalanche and Solana) | live |
-| Contract verification | — | Blockscout API v2 | live; "verified" cached 24 h, "not verified" 10 min |
+| Contract verification | — | Blockscout API v2; Sourcify API v2 when Blockscout gives no answer | live; "verified" cached 24 h, "not verified" 10 min |
 
 `GET /status` reports the list versions verdicts are using right now, their age, and the last refresh attempt.
 

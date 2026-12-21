@@ -112,7 +112,7 @@ Optional variables:
 | `GIT_COMMIT` | set by `scripts/deploy.sh`; shown in `/healthz` |
 | `SIMULATION` | `"off"` disables transaction simulation (`eth_simulateV1`) |
 | `SIMULATION_RPC_URLS` | JSON `{caip2: url}` overriding the simulation RPCs (they must serve `eth_simulateV1`) |
-| `CONTRACT_INTEL` | `"off"` disables contract-verification lookups (Blockscout) |
+| `CONTRACT_INTEL` | `"off"` disables contract-verification lookups (Blockscout, and Sourcify when Blockscout gives no answer) |
 | `FEEDS_URL` | base URL of the published feeds for runtime refresh (default: this repository's `feeds` branch); `"off"` keeps the embedded snapshot |
 | `KIT_WATCH` | `"off"` disables the kit watch: the block-scanning cron and its evaluation-time lookups |
 

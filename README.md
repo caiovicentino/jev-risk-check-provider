@@ -380,7 +380,7 @@ The Snap is **not yet published to npm nor allowlisted by MetaMask**, so there i
 What a check sends where, so you can decide what to put in a request:
 
 - **The model vendor.** TypeSafe's Jev model, reached through the Vercel AI Gateway, receives the request's fields (including `context`) and the provider's own findings. Before that, the server redacts private keys, seed phrases and x402check credit tokens from `context`. Nothing else is redacted. We have not yet confirmed the vendor's retention terms, so leave secrets and personal data out of `context`.
-- **Public RPC operators and Blockscout** receive the addresses and, for a simulation, the transaction.
+- **Public RPC operators and Blockscout** receive the addresses and, for a simulation, the transaction. When Blockscout gives no answer, **Sourcify** receives the address of the contract whose verification is looked up.
 - **Cloudflare** runs the Worker. Workers Logs keep only the Worker's own log lines, which by design carry no request bodies or tokens; invocation logs are off (`invocation_logs = false`), so no request metadata or header is stored there. Cloudflare's zone analytics still count requests by path, status, user agent and country.
 - **x402check's KV** keeps a record of each settlement (network, transaction, route) for 400 days, for reconciliation. Credit tokens are stored only as their SHA-256.
 - **Attestations** carry what the verdict covers (`sub`, `payment`, `interaction`, `aud`) and hashes of the request (`input_hash`, `request_hash`), not the `context` itself.
@@ -393,7 +393,7 @@ Code is MIT. Data sources:
 - MetaMask eth-phishing-detect (DBAD-1.2, embedded as a derived hash set, attributed);
 - ScamSniffer scam-database (GPL-3.0, runtime only: never committed or bundled);
 - Forta labelled datasets (MIT, derived code fingerprints);
-- Blockscout and public JSON-RPC endpoints.
+- Blockscout, Sourcify and public JSON-RPC endpoints.
 
 See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). OFAC and MetaMask are refreshed daily by `.github/workflows/feeds.yml` and swapped in at runtime after verification. [`/status`](https://x402check.xyz/status) shows the versions in use. Manual refresh: `npm run ofac:update`, `npm run feeds:update`.
 
