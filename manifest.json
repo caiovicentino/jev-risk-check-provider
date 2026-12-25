@@ -1,0 +1,17 @@
+{
+  "format": 1,
+  "generated_at": "2026-12-25T12:12:53.819Z",
+  "metamask": {
+    "as_of": "2026-12-25",
+    "commit": "bf00d7725086d81dbdcfd4b963a629d753bb6636",
+    "entries": 118380,
+    "bin_sha256": "1b90c00ac1f5d4364ac065fecf32b7109f3ddcf51ff4334c0ead62b65623f82b",
+    "json_sha256": "a7af71289d54c78b5aba982edc6541f666b930b14a19afd90673ec032a688c29"
+  },
+  "ofac": {
+    "publish_date": "2026-12-18",
+    "addresses": 1078,
+    "json_sha256": "da861147e9c8103ed85deeebe38de17712bfb3c3b2935468cf8606907f523405",
+    "xml_sha256": "85678d080394baa053f1cd85ad69e1a3586d781ea17e371e1cc9ef8de4623873"
+  }
+}
